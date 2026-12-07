@@ -72,6 +72,54 @@ class OwnedNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Dota 2", text)
         self.assertIn("当前共 268 款", text)
 
+    async def test_text_only_owned_batch_lists_all_names_on_single_page(self):
+        stub = _Stub()
+        noti = {
+            "type": "owned_batch", "sid": "s1", "name": "阿猫", "added_at": 1,
+            "owned_count": 268, "added_count": 2, "shown_count": 2,
+            "page": 1, "pages": 1,
+            "items": [{"appid": "570", "name": "Dota 2"}, {"appid": "730", "name": ""}],
+        }
+
+        with patch.object(stub, "_render_notification_image", new_callable=AsyncMock) as render:
+            failed = await stub._send_merged_notification("111", [noti])
+
+        render.assert_not_awaited()
+        self.assertEqual(failed, [])
+        self.assertEqual(len(stub.context.messages), 1)
+        self.assertEqual(_chain_text(stub.context.messages[0][1]).splitlines(), [
+            "📚【阿猫】新入库 2 款（当前共 268 款）",
+            "第 1/1 页",
+            "• Dota 2",
+            "• AppID 730",
+        ])
+
+    async def test_text_only_owned_batch_lists_each_page_and_indicates_omissions(self):
+        stub = _Stub()
+        first = {
+            "type": "owned_batch", "sid": "s1", "name": "阿猫", "added_at": 1,
+            "owned_count": 268, "added_count": 3, "shown_count": 2,
+            "page": 1, "pages": 3, "items": [{"appid": "570", "name": "Dota 2"}],
+        }
+        second = dict(first, page=2, items=[{"appid": "730", "name": "Counter-Strike 2"}])
+
+        for noti in (first, second):
+            self.assertEqual(await stub._send_merged_notification("111", [noti]), [])
+
+        self.assertEqual(len(stub.context.messages), 2)
+        first_text, second_text = [_chain_text(chain) for _, chain in stub.context.messages]
+        self.assertEqual(first_text.splitlines(), [
+            "📚【阿猫】新入库 3 款（当前共 268 款）",
+            "第 1/3 页",
+            "• Dota 2",
+            "另有 1 款未列出（达到播报页数上限）",
+        ])
+        self.assertEqual(second_text.splitlines(), [
+            "📚【阿猫】新入库 3 款（当前共 268 款）",
+            "第 2/3 页",
+            "• Counter-Strike 2",
+        ])
+
     async def test_render_flag_false_skips_image(self):
         stub = _Stub()
         path = await stub._render_notification_image({"type": "owned", "render": False})

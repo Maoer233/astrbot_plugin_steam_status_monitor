@@ -242,8 +242,9 @@ class NotificationTrackingMixin:
             msg_chain = []
             included = []
             retry = []
+            send_image = self.config.get("notify_send_image", True)
             for notification in matched_notifications:
-                if self.config.get("notify_send_image", True):
+                if send_image:
                     key = id(notification)
                     if key not in images:
                         images[key] = await self._render_notification_image(notification)
@@ -256,15 +257,23 @@ class NotificationTrackingMixin:
                         f"（当前共 {notification.get('owned_count') or 0} 款）\n"
                     )
                 elif notification["type"] == "owned_batch":
-                    count = notification.get("added_count") or len(notification.get("items") or [])
+                    items = notification.get("items") or []
+                    count = notification.get("added_count") or len(items)
                     page = notification.get("page") or 1
                     pages = notification.get("pages") or 1
                     line = (
                         f"📚【{notification['name']}】新入库 {count} 款"
                         f"（当前共 {notification.get('owned_count') or 0} 款）\n"
                     )
-                    if page == 1:
+                    if page == 1 or not send_image:
                         line += f"第 {page}/{pages} 页\n"
+                    if not send_image:
+                        for item in items:
+                            name = item.get("name") or f"AppID {item['appid']}"
+                            line += f"• {name}\n"
+                        shown = notification.get("shown_count") or 0
+                        if page == 1 and 0 < shown < count:
+                            line += f"另有 {count - shown} 款未列出（达到播报页数上限）\n"
                 elif notification["type"] == "online":
                     line = f"🔵【{notification['name']}】已上线\n"
                 elif notification["type"] == "offline":
@@ -281,7 +290,7 @@ class NotificationTrackingMixin:
                 if len(msg_chain) > before:
                     included.append(notification)
                 elif (
-                    self.config.get("notify_send_image", True)
+                    send_image
                     and notification["type"] not in ("online", "offline")
                     and not self._is_intentionally_unrendered(notification)
                 ):
