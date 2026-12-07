@@ -1,5 +1,8 @@
 # Steam 状态监控插件V3 ![MIT](https://img.shields.io/badge/LICENSE-MIT-blue?style=flat-square) ![Python](https://img.shields.io/badge/Python-3.7+-blue?style=flat-square) ![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.24.2-purple?style=flat-square) [![Stars](https://img.shields.io/github/stars/Maoer233/astrbot_plugin_steam_status_monitor?style=flat-square)](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor) [![Last Commit](https://img.shields.io/github/last-commit/Maoer233/astrbot_plugin_steam_status_monitor?style=flat-square)](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor/pulls)
 
+> 💬 **交流群：881855879**
+> 反馈功能建议、报告问题、闲聊都欢迎喵~
+
 ## 访问统计
 ![访问统计](https://count.getloli.com/get/@astrbot_ssm?theme=rule34)
 
@@ -232,7 +235,7 @@ AstrBot 只扫描 `Star` 子类上的命令装饰器，注册桩必须留在插�
 如果显示缺少依赖，你可以尝试下载以下工具来进行修复
 pip install "httpx[socks]" "Pillow>=9.5,<14"
 
-可以添加QQ：1912584909 或加交流群：881855879 来反馈功能和建议 闲聊也欢迎喵~
+依赖相关的问题也可以到交流群（881855879）反馈。
 
 ## 🔗 关联项目
 📢 **Steam Monitor 独立版**：[@NeP](https://github.com/nep-0) 用 Go 重写的零依赖版本，无需 AstrBot，单文件运行，Web 管理界面，开箱即用。
