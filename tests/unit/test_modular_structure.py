@@ -18,11 +18,17 @@ class ModularStructureTests(unittest.TestCase):
         self.assertEqual("SteamStatusMonitorV3", classes[0].bases[0].id)
         extra = []
         terminate = None
+        # 入口类允许存在的方法白名单：
+        # - terminate：AstrBot 只调用入口类 __dict__ 里的 terminate
+        # - steam_owned_games：LLM 工具注册桩必须留在入口模块，AstrBot 按
+        #   handler.__module__ 匹配插件路径绑定实例，放在 src/ 子模块会绑定失败
+        allowed_methods = {"terminate", "steam_owned_games"}
         for node in classes[0].body:
             if isinstance(node, (ast.Expr, ast.Pass)):
                 continue
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "terminate":
-                terminate = node
+            if isinstance(node, ast.AsyncFunctionDef) and node.name in allowed_methods:
+                if node.name == "terminate":
+                    terminate = node
                 continue
             extra.append(node)
         self.assertEqual([], [type(node).__name__ for node in extra])
