@@ -134,11 +134,18 @@ class AchievementTrackingMixin:
             return False
 
         msg_parts = []
+        send_image = self.config.get("notify_send_image", True)
         if self.config.get("notify_send_text", True):
-            msg_parts.append(Plain(f"🏆【{player_name}】在 {game_name} 解锁成就："))
+            text = f"🏆【{player_name}】在 {game_name} 解锁成就："
+            if not send_image:
+                text += "\n" + "\n".join(
+                    f"• {(details or {}).get(apiname, {}).get('name') or apiname}"
+                    for apiname in achievements_to_notify
+                )
+            msg_parts.append(Plain(text))
 
         tmp_path = None
-        if self.config.get("notify_send_image", True) and details:
+        if send_image and details:
             unlocked_set = await self.achievement_monitor.get_player_achievements(
                 self.API_KEY, group_id, steamid, gameid, game_name=game_name
             )
