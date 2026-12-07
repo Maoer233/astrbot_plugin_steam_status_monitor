@@ -11,7 +11,7 @@ from datetime import datetime
 
 from PIL import Image, ImageDraw, ImageOps
 
-from ...shared.fonts import load_truetype
+from ...shared.fonts import font_px, load_truetype
 from .game_detail import (
     STEAM_BLUE,
     STEAM_BORDER,
@@ -179,7 +179,7 @@ def render_owned_game_image(
     divider_y = left_y
     left_y += 12 + 24  # 「新入库」
     title_top = left_y
-    line_h = title_font.size + 8
+    line_h = font_px(title_font, 18) + 8
     left_y += len(title_lines) * line_h
     if english_name:
         left_y += 22

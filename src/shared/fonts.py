@@ -132,4 +132,19 @@ def load_truetype(name: str, size: int, fallbacks: tuple[str, ...] | list[str] =
     if fallback_key not in _logged_missing:
         _logged_missing.add(fallback_key)
         logger.error("[Font] 字体 %s 加载失败，已回退默认字体，卡片可能出现方块字", name)
-    return ImageFont.load_default()
+    # 必须传 size：Pillow 13 的 load_default 仅在带 size 时才走 truetype 分支，
+    # 返回 FreeTypeFont（.size 为 int）。不传时会返回点阵 ImageFont，其 .size
+    # 缺失或非整数，向下游渲染传入 float 坐标，Pillow 13 会直接抛 TypeError。
+    return ImageFont.load_default(size)
+
+
+def font_px(font, default: int) -> int:
+    """取字体的像素尺寸；点阵字体等没有整数 size 的对象回退到 default。
+
+    Pillow 13 起，resize / alpha_composite / Image.new 等接口严格要求整数。
+    字体尺寸是渲染坐标的上游来源，这里统一收口为 int，避免 float 向下游传导。
+    """
+    try:
+        return int(font.size)
+    except (AttributeError, TypeError, ValueError):
+        return int(default)

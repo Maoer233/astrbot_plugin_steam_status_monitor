@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw, ImageFont
 import random
 from .steam_cover import get_steam_library_cover_url
 
-from ...shared.fonts import load_truetype
+from ...shared.fonts import font_px, load_truetype
 from ...shared.paths import IMAGES_DIR
 from ...shared.logging import logger
 from ...shared.network import httpx_client_kwargs
@@ -443,7 +443,7 @@ def render_game_start_image(player_name, avatar_path, game_name, cover_path, pla
     game_name_padded = pad_game_name(game_name, min_cn_len=10)
     game_name_lines = text_wrap(game_name_padded, font, text_area_w)
     line_height = 36
-    block_height = line_height * (1 + len(player_lines) + len(game_name_lines)) + 10 + font_small.size + 4
+    block_height = line_height * (1 + len(player_lines) + len(game_name_lines)) + 10 + font_px(font_small, 16) + 4
     # 有玩家人数时，为右上角玩家人数预留少量顶部空间，避免玩家名与它重叠
     top_pad = 15 if online_text else 8
     text_y = max(top_pad, (img_h - block_height) // 2)

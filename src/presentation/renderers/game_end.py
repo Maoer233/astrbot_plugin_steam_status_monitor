@@ -13,7 +13,7 @@ from .game_start import (
     get_horizontal_cover_path,
 )
 from .steam_cover import get_steam_library_cover_url
-from ...shared.fonts import load_truetype
+from ...shared.fonts import font_px, load_truetype
 from ...shared.paths import IMAGES_DIR
 
 # 更深的蓝紫色到黑色渐变
@@ -383,10 +383,10 @@ def render_game_end_image(player_name, avatar_path, game_name, cover_path, end_t
     game_name_lines = text_wrap(game_name, font_game, max_game_name_w)
     max_lines = 2
     for idx, line in enumerate(game_name_lines[:max_lines]):
-        draw.text((title_x, game_name_y + idx * (font_game.size + 2)), line, font=font_game, fill=(220,220,255,255), stroke_width=2, stroke_fill=(0,0,0,255))
+        draw.text((title_x, game_name_y + idx * (font_px(font_game, 22) + 2)), line, font=font_game, fill=(220,220,255,255), stroke_width=2, stroke_fill=(0,0,0,255))
 
     # 6. 空几行（间隔）
-    tip_y = game_name_y + font_game.size + 28
+    tip_y = game_name_y + font_px(font_game, 22) + 28
 
     # 7. 进度条和时长文本，放在头像列的底部，与今日人品同列
     bar_x = avatar_x
@@ -407,7 +407,7 @@ def render_game_end_image(player_name, avatar_path, game_name, cover_path, end_t
         print(f"[game_end_render] 跳过进度条渲染，bar_w={bar_w}")
 
     # 8. 友好提示词，玩家名列底部，且与进度条有间隔
-    tip_y = bar_y - font_tip.size - 8
+    tip_y = bar_y - font_px(font_tip, 16) - 8
     draw.text((bar_x, tip_y), tip_text, font=font_tip, fill=(200,180,255,200), stroke_width=1, stroke_fill=(0,0,0,255))
     return img.convert("RGB")
 
