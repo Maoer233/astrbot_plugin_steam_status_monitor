@@ -2,6 +2,7 @@
 # 汇率表为 open.er-api.com 与 frankfurter.app 双源交叉核验值（差异 <0.4%，UTC 2026-09-10 更新）；
 # 可直接修改 RATES 维护。金额按“外币 → CNY → 目标币种”两步折算。
 import re
+from math import isfinite
 
 RATES = {
     "CNY": 1.0,     # 人民币
@@ -83,52 +84,91 @@ def extract_steam_appid(text):
     return match.group(1) if match else None
 
 
-def convert(price, from_currency, to_currency, rates=None):
-    """将金额从 from_currency 折算到 to_currency；任一币种无汇率或金额非数值时原样返回。"""
-    if price is None or not from_currency or not to_currency:
-        return price
-    table = rates or RATES
-    frm = str(from_currency).upper()
-    to = str(to_currency).upper()
-    if frm == to:
-        return price
+def normalize_price_currency(value):
+    code = str(value or "").strip().upper()
+    return code if re.fullmatch(r"[A-Z]{3}", code) else ""
+
+
+def price_amount(value):
+    """解析可信的非负金额；缺失与明确的零元分开。"""
+    if isinstance(value, bool):
+        return None
     try:
-        amount = float(price)
-    except (TypeError, ValueError):
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if isfinite(amount) and amount >= 0 else None
+
+
+def steam_store_price_fields(price_overview):
+    """Steam appdetails 的价格以最小单位返回；不为缺失字段补零。"""
+    price = price_overview if isinstance(price_overview, dict) else {}
+    currency = normalize_price_currency(price.get("currency"))
+    final = price_amount(price.get("final")) if currency else None
+    initial = price_amount(price.get("initial")) if currency else None
+    return {
+        "currency": currency,
+        "current_price": final / 100 if final is not None else None,
+        "current_regular": initial / 100 if initial is not None else None,
+        "cut": price.get("discount_percent") or 0,
+    }
+
+
+def _converted_amount(price, source, target, table):
+    amount = price_amount(price)
+    if amount is None or not source or not target:
+        return None
+    if source == target:
+        return amount
+    source_rate = price_amount(table.get(source))
+    target_rate = price_amount(table.get(target))
+    if not source_rate or not target_rate:
+        return None
+    result = amount * source_rate / target_rate
+    return round(result, 2) if isfinite(result) else None
+
+
+def convert(price, from_currency, to_currency, rates=None):
+    """折算金额；币种或金额无法折算时原样返回。"""
+    source = normalize_price_currency(from_currency)
+    target = normalize_price_currency(to_currency)
+    if source == target:
         return price
-    f_rate = table.get(frm)
-    t_rate = table.get(to)
-    if not f_rate or not t_rate:
-        return price
-    return round(amount * f_rate / t_rate, 2)
+    converted = _converted_amount(price, source, target, RATES if rates is None else rates)
+    return price if converted is None else converted
 
 
 def summary_to_currency(summary, target="CNY", rates=None):
-    """将价格摘要金额统一折算为目标币种，返回新 dict。
-
-    顶层当前价使用 ``currency``；Steam 史低、历史最低价和第三方价格
-    分别使用自己的来源币种字段，避免跨来源金额被错误解释或重复换算。
-    """
-    out = dict(summary or {})
-    target = str(target or "CNY").upper()
-    table = rates or RATES
-    fields = (
-        ("current_price", "currency"),
-        ("current_regular", "currency"),
-        ("steam_low", "steam_low_currency"),
-        ("history_low", "history_low_currency"),
-        ("lowest", "history_low_currency"),
-        ("cdk_amount", "cdk_currency"),
+    """从原币种摘要换汇，现价及原价作为一组转换，始终返回副本。"""
+    raw = summary or {}
+    out = dict(raw)
+    target = normalize_price_currency(target or "CNY")
+    table = RATES if rates is None else rates
+    groups = (
+        ("currency", ("current_price", "current_regular")),
+        ("steam_low_currency", ("steam_low",)),
+        ("history_low_currency", ("history_low",)),
+        ("lowest_currency", ("lowest",)),
+        ("cdk_currency", ("cdk_amount",)),
     )
-    for field, currency_field in fields:
-        amount = out.get(field)
-        source = str(out.get(currency_field) or "").upper()
-        if amount is None or not source or source == target:
+    for currency_field, fields in groups:
+        source = normalize_price_currency(raw.get(currency_field))
+        if not source and currency_field == "lowest_currency":
+            # lowest 是历史最低的旧字段，旧摘要可能只带 history_low_currency。
+            source = normalize_price_currency(raw.get("history_low_currency"))
+        amounts = {field: price_amount(raw[field]) for field in fields if field in raw}
+        if not amounts:
             continue
-        if source not in table or target not in table:
+        out.update(amounts)
+        if source or currency_field in raw:
+            out[currency_field] = source
+        known = {field: amount for field, amount in amounts.items() if amount is not None}
+        if not known or not source or not target or source == target:
             continue
-        out[field] = convert(amount, source, target, table)
-        out[currency_field] = target
-    if out.get("currency"):
-        out["currency"] = str(out["currency"]).upper()
+        converted = {
+            field: _converted_amount(amount, source, target, table) for field, amount in known.items()
+        }
+        if all(amount is not None for amount in converted.values()):
+            out.update(converted)
+            out[currency_field] = target
     return out

@@ -2,16 +2,40 @@
 """排行榜图片渲染模块
 参考 steam_list_render.py 的实色卡片风格，不使用磨砂玻璃透明效果
 """
-import os
 import io
-import math
+from itertools import islice
 import asyncio
-import httpx
+import numpy as np
 from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
-from .game_start import get_avatar_frame_url, get_avatar_frame_path
+from .game_start import get_avatar_path
 from ...shared.fonts import load_truetype
-from ...shared.logging import logger
+from ...shared.render_images import require_target_size, encode_png
+from ...shared.render_worker import RenderBusyError, run_render
+from .glass_theme import (
+    COLOR_GOLD,
+    COLOR_ONLINE,
+    STYLE_GLASS,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SUBTLE,
+    _rounded_mask,
+    draw_glass_panel,
+    draw_glass_pill,
+    draw_text_clipped,
+    finite_number,
+    clamp_ratio,
+    draw_version_watermark,
+    load_glass_font,
+    load_image_rgba,
+    normalize_render_style,
+    paste_glowing_avatar,
+    paste_rounded_image,
+    prepare_blurred_backdrop,
+    render_aurora_canvas,
+    text_width,
+    truncate_line,
+)
 
 # Steam 深色主题色板（参考 steam_list_render）
 BG_TOP = (44, 62, 80)        # #2c3e50
@@ -80,53 +104,32 @@ def _get_bold_font(font_path, size):
     return load_truetype("NotoSansHans-Medium.otf", size, fallbacks=extra)
 
 
+def _minutes(value):
+    number = finite_number(value)
+    return number if number is not None and 0 <= number <= 10**16 else None
+
+
 def _format_hours(minutes):
-    """分钟转可读时长"""
+    if minutes is None:
+        return "未知"
     h = minutes / 60.0
+    if h >= 10**6:
+        return f"{h:.1e}h"
     if h >= 1:
         return f"{h:.1f}h"
     return f"{int(minutes)}min"
 
 
 def _truncate_text(draw, text, font, max_width):
-    """截断过长文本，加省略号"""
-    # 防御性清洗：确保 text 是字符串
     if isinstance(text, (tuple, list)):
         text = text[0] if text else ""
-    text = str(text) if text is not None else ""
-    bbox = draw.textbbox((0, 0), text, font=font)
-    if bbox[2] - bbox[0] <= max_width:
-        return text
-    for i in range(len(text) - 1, 0, -1):
-        truncated = text[:i] + "…"
-        bbox = draw.textbbox((0, 0), truncated, font=font)
-        if bbox[2] - bbox[0] <= max_width:
-            return truncated
-    return "…"
+    return truncate_line(draw, text, font, max_width)
 
 
 async def _fetch_avatar(avatar_url, data_dir, sid, proxy=None):
-    """获取玩家头像（复用缓存）"""
     if not avatar_url:
         return None
-    avatar_dir = os.path.join(data_dir, "avatars")
-    os.makedirs(avatar_dir, exist_ok=True)
-    path = os.path.join(avatar_dir, f"{sid}.jpg")
-    if os.path.exists(path):
-        try:
-            return Image.open(path).convert("RGBA")
-        except Exception:
-            pass
-    try:
-        async with httpx.AsyncClient(timeout=10, proxy=proxy) as client:
-            resp = await client.get(avatar_url)
-            if resp.status_code == 200:
-                with open(path, "wb") as f:
-                    f.write(resp.content)
-                return Image.open(io.BytesIO(resp.content)).convert("RGBA")
-    except Exception:
-        pass
-    return None
+    return await get_avatar_path(data_dir, sid, avatar_url, proxy=proxy)
 
 
 def _split_segment_widths(minutes, fill_w):
@@ -138,15 +141,7 @@ def _split_segment_widths(minutes, fill_w):
     if count == 0 or fill_w <= 0:
         return [0] * count
 
-    values = []
-    for value in minutes:
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            number = 0.0
-        if not math.isfinite(number) or number < 0:
-            number = 0.0
-        values.append(number)
+    values = [_minutes(value) or 0.0 for value in minutes]
 
     total = sum(values)
     if total <= 0:
@@ -168,14 +163,11 @@ def _split_segment_widths(minutes, fill_w):
 def _prepare_display_games(games, limit=MAX_GAMES_PER_PLAYER):
     """过滤 0 分钟、按分钟降序、截断到 limit，其余合并为「其他（N 款）」。"""
     normalized = []
-    for index, game in enumerate(games or []):
+    for index, game in enumerate(islice(games or (), 8192)):
         if not isinstance(game, dict):
             continue
-        try:
-            minutes = float(game.get("minutes", 0) or 0)
-        except (TypeError, ValueError):
-            minutes = 0.0
-        if not math.isfinite(minutes) or minutes <= 0:
+        minutes = _minutes(game.get("minutes"))
+        if not minutes:
             continue
         normalized.append({
             "name": game.get("name") or "未知游戏",
@@ -213,7 +205,7 @@ def _prepare_display_games(games, limit=MAX_GAMES_PER_PLAYER):
     return prepared
 
 
-def _draw_segment_bar(draw, x, y, w, h, games, colors, max_total=None):
+def _draw_segment_bar(draw, x, y, w, h, games, colors, max_total=None, *, player_minutes=None):
     """绘制分段彩色进度条。
 
     返回 (fill_w, player_total, segments)；segments 记录每段
@@ -222,28 +214,13 @@ def _draw_segment_bar(draw, x, y, w, h, games, colors, max_total=None):
     if w <= 0 or h <= 0 or not games:
         return 0, 0, []
 
-    minutes = []
-    for game in games:
-        try:
-            value = float((game or {}).get("minutes", 0) or 0)
-        except (TypeError, ValueError):
-            value = 0.0
-        if not math.isfinite(value) or value < 0:
-            value = 0.0
-        minutes.append(value)
-
+    minutes = [_minutes((game or {}).get("minutes")) or 0.0 for game in games]
     player_total = sum(minutes)
     if player_total <= 0:
         return 0, player_total, []
-
-    try:
-        max_total = float(max_total or 0)
-    except (TypeError, ValueError):
-        max_total = 0.0
-    if not math.isfinite(max_total) or max_total <= 0:
-        max_total = player_total
-
-    fill_ratio = min(player_total / max_total, 1.0)
+    progress_total = player_total if player_minutes is None else player_minutes
+    reference = _minutes(max_total) or player_total
+    fill_ratio = clamp_ratio(progress_total / reference) or 0.0
     fill_w = min(int(w), max(0, int(w * fill_ratio)))
     if fill_w <= 0:
         return 0, player_total, []
@@ -272,18 +249,284 @@ def _draw_segment_bar(draw, x, y, w, h, games, colors, max_total=None):
     return fill_w, player_total, segments
 
 
-async def render_rank_image(data_dir, rank_data, period_label, font_path=None, proxy=None, cover_fetcher=None, avatar_frame_paths=None):
-    """渲染排行榜图片
-    Args:
-        data_dir: 数据目录
-        rank_data: [{sid, name, total_minutes, games:[{name,minutes}]}] 已排序
-        period_label: 时间范围标签，如"今日" / "最近7天"
-        font_path: 字体路径
-        proxy: 代理
-        cover_fetcher: async callable(gameid) -> 本地封面路径
-    Returns:
-        PNG 图片 bytes
-    """
+def _draw_glass_segment_bar(canvas, x, y, w, h, games, colors, max_total=None, *, player_minutes=None) -> int:
+    """毛玻璃分段进度条：独立 RGBA 图层绘制 16% 半透明底槽 + 严丝合缝直角色块 + 整条统一胶囊圆角裁切。"""
+    bw = int(w)
+    bh = int(h)
+    if bw <= 0 or bh <= 0:
+        return 0
+    radius = max(1, bh // 2)
+
+    # 1. 半透明无描边底槽（G3 修复）
+    track_mask = _rounded_mask(bw, bh, radius)
+    track = Image.new("RGBA", (bw, bh), (255, 255, 255, 42))
+    track.putalpha(
+        Image.fromarray(
+            (np.asarray(track_mask, dtype=np.uint16) * 42 // 255).astype(np.uint8),
+            mode="L",
+        )
+    )
+    canvas.alpha_composite(track, (int(x), int(y)))
+
+    if not games:
+        return 0
+    minutes = [_minutes((game or {}).get("minutes")) or 0.0 for game in games]
+    player_total = sum(minutes)
+    if player_total <= 0:
+        return 0
+    progress_total = player_total if player_minutes is None else player_minutes
+    reference = _minutes(max_total) or player_total
+    fill_ratio = clamp_ratio(progress_total / reference) or 0.0
+    fill_w = min(bw, max(0, int(bw * fill_ratio)))
+    if fill_w <= 0:
+        return 0
+
+    # 2. 直角拼接各段色块，再整体用胶囊圆角遮罩裁切首尾两端（段间零缝隙）
+    seg_layer = Image.new("RGBA", (fill_w, bh), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(seg_layer)
+    widths = _split_segment_widths(minutes, fill_w)
+    cursor = 0
+    for idx_seg, seg_w in enumerate(widths):
+        if seg_w <= 0:
+            continue
+        col = colors[idx_seg % len(colors)] if colors else SEGMENT_COLOR_OTHER
+        sd.rectangle((cursor, 0, cursor + seg_w - 1, bh - 1), fill=tuple(col) + (246,))
+        cursor += seg_w
+
+    fill_mask = _rounded_mask(fill_w, bh, min(radius, max(1, fill_w // 2)))
+    orig_a = np.asarray(seg_layer.getchannel("A"), dtype=np.uint16)
+    mask_a = np.asarray(fill_mask, dtype=np.uint16)
+    seg_layer.putalpha(Image.fromarray(((orig_a * mask_a) // 255).astype(np.uint8), mode="L"))
+    canvas.alpha_composite(seg_layer, (int(x), int(y)))
+    return fill_w
+
+
+def _render_rank_glass(rank_data, period_label, avatars, covers, font_path, avatar_frame_paths, version):
+    font_title = load_glass_font(26, weight="bold", font_path=font_path)
+    font_subtitle = load_glass_font(13, weight="regular", font_path=font_path)
+    font_rank = load_glass_font(24, weight="bold", font_path=font_path)
+    font_name = load_glass_font(20, weight="bold", font_path=font_path)
+    font_time = load_glass_font(13, weight="bold", font_path=font_path)
+    font_game = load_glass_font(14, weight="regular", font_path=font_path)
+    font_pct = load_glass_font(12, weight="medium", font_path=font_path)
+
+    n = len(rank_data)
+    prepared_games = [_prepare_display_games(player.get("games", [])) for player in rank_data]
+
+    if n == 0:
+        height = 200
+        canvas = render_aurora_canvas(WIDTH, height)
+        draw_glass_panel(
+            canvas,
+            (CARD_MARGIN, 20, WIDTH - CARD_MARGIN, height - 24),
+            radius=18,
+            tint=(212, 238, 255, 20),
+            sheen_top_alpha=34,
+            shadow=True,
+        )
+        draw = ImageDraw.Draw(canvas)
+        title = truncate_line(draw, f"{str(period_label)[:256]}游戏时长排行榜", font_title, WIDTH - 2 * CARD_MARGIN - 24)
+        draw.text((WIDTH / 2, 74), title, font=font_title, fill=TEXT_PRIMARY, anchor="mm")
+        draw.text((WIDTH / 2, 118), "暂无游玩记录", font=font_subtitle, fill=TEXT_SUBTLE, anchor="mm")
+        draw_version_watermark(canvas, version, right_pad=8, bottom_pad=4)
+        buf = io.BytesIO()
+        canvas.convert("RGB").save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+    header_h = 80
+    card_area_top = header_h + CARD_MARGIN
+    totals = [_minutes(p.get("total_minutes")) for p in rank_data]
+    total_min = sum(value for value in totals if value is not None) if any(value is not None for value in totals) else None
+    max_total_minutes = totals[0] or 0
+
+    card_heights = []
+    for idx, _player in enumerate(rank_data):
+        game_count = len(prepared_games[idx])
+        if game_count <= 1:
+            card_heights.append(155)
+        elif game_count == 2:
+            card_heights.append(170)
+        else:
+            card_heights.append(max(CARD_HEIGHT, TABLE_TOP + game_count * TABLE_ROW_H + 38))
+    total_cards_h = sum(card_heights) + max(0, n - 1) * CARD_GAP
+    height = card_area_top + total_cards_h + 30
+
+    card_offsets = [card_area_top]
+    for ch in card_heights[:-1]:
+        card_offsets.append(card_offsets[-1] + ch + CARD_GAP)
+
+    canvas = render_aurora_canvas(
+        WIDTH,
+        height,
+        accent_primary=(60, 166, 228),
+        accent_secondary=(48, 156, 146),
+    )
+    blurred_bg = prepare_blurred_backdrop(canvas, blur_radius=20)
+
+    # 顶部标题毛玻璃横幅
+    draw_glass_panel(
+        canvas,
+        (CARD_MARGIN, 12, WIDTH - CARD_MARGIN, 12 + header_h),
+        radius=16,
+        tint=(212, 238, 255, 20),
+        sheen_top_alpha=34,
+        shadow=True,
+        preblurred_bg=blurred_bg,
+    )
+    draw = ImageDraw.Draw(canvas)
+    title = truncate_line(draw, f"{str(period_label)[:256]}游戏时长排行榜", font_title, WIDTH - 2 * CARD_MARGIN - 24)
+    draw.text((WIDTH / 2, 36), title, font=font_title, fill=TEXT_PRIMARY, anchor="mm")
+    today_str = datetime.now().strftime("%Y/%m/%d")
+    subtitle = f"{today_str}  ·  共 {n} 位玩家  ·  合计 {_format_hours(total_min)}"
+    draw.text((WIDTH / 2, 68), subtitle, font=font_subtitle, fill=TEXT_SUBTLE, anchor="mm")
+
+    rank_hi_borders = {
+        1: ((255, 226, 118, 225), (178, 136, 46, 105), (255, 212, 88, 175)),
+        2: ((228, 236, 246, 210), (140, 152, 168, 95), (198, 214, 232, 150)),
+        3: ((234, 172, 112, 210), (156, 98, 52, 95), (218, 148, 86, 150)),
+    }
+    use_card_shadow = n <= 8
+
+    for idx, player in enumerate(rank_data):
+        rank_no = idx + 1
+        cx = CARD_MARGIN
+        cy = card_offsets[idx]
+        cw = WIDTH - 2 * CARD_MARGIN
+        ch = card_heights[idx]
+
+        hi_col, lo_col, halo_col = rank_hi_borders.get(
+            rank_no,
+            ((255, 255, 255, 106), (215, 238, 255, 28), (112, 202, 255, 135)),
+        )
+        draw_glass_panel(
+            canvas,
+            (cx, cy, cx + cw, cy + ch),
+            radius=15,
+            tint=(232, 240, 255, 22) if rank_no <= 3 else (210, 236, 255, 18),
+            sheen_top_alpha=32 if rank_no <= 3 else 24,
+            border_highlight=hi_col,
+            border_muted=lo_col,
+            border_width=1.65 if rank_no <= 3 else 1.15,
+            shadow=use_card_shadow,
+            preblurred_bg=blurred_bg,
+        )
+
+        rank_color = RANK_TEXT_COLOR.get(rank_no, (164, 184, 204))
+        draw.text((cx + 16, cy + 20), f"#{rank_no}", font=font_rank, fill=(*rank_color, 255))
+
+        avatar_x = cx + 62
+        avatar_y = cy + 16
+        av_obj = None if isinstance(avatars[idx], BaseException) else avatars[idx]
+        frame_path = (avatar_frame_paths or {}).get(player.get("sid"))
+        paste_glowing_avatar(
+            canvas,
+            av_obj,
+            (avatar_x, avatar_y),
+            AVATAR_SIZE,
+            circle=True,
+            halo_color=halo_col,
+            halo_blur=7,
+            avatar_frame=frame_path,
+        )
+
+        name_x = cx + TABLE_LEFT
+        player_name = _truncate_text(draw, player["name"], font_name, 200)
+        draw.text((name_x, cy + 15), player_name, font=font_name, fill=TEXT_PRIMARY)
+
+        draw_glass_pill(
+            canvas,
+            (name_x, cy + 43),
+            f"总时长 {_format_hours(totals[idx])}",
+            font_time,
+            text_color=(255, 224, 128, 255),
+            fill=(74, 62, 28, 120),
+            outline=(255, 208, 92, 105),
+            pad_x=10,
+            pad_y=2,
+        )
+
+        cover_path = None if isinstance(covers[idx], BaseException) else covers[idx]
+        cover_x = cx + cw - COVER_W - 16
+        cover_y = cy + 14
+        paste_rounded_image(
+            canvas,
+            load_image_rgba(cover_path),
+            (cover_x, cover_y, cover_x + COVER_W, cover_y + COVER_H),
+            radius=8,
+            fit_mode="cover",
+            placeholder_text="STEAM",
+        )
+
+        display_games = prepared_games[idx]
+        tbl_left = cx + TABLE_LEFT
+        tbl_right = cover_x - 16
+        name_max_w = (tbl_right - tbl_left) - TIME_COL_W - 8
+
+        for row_i, game in enumerate(display_games):
+            row_y = cy + TABLE_TOP + row_i * TABLE_ROW_H
+            gcolor = tuple(game["color"]) + (245,)
+            truncated = _truncate_text(draw, game["name"], font_game, name_max_w)
+            draw_text_clipped(canvas, (tbl_left - 1, row_y, tbl_left + name_max_w, row_y + TABLE_ROW_H),
+                              (tbl_left, row_y), truncated, font_game, fill=gcolor)
+            gtime = _format_hours(game["minutes"])
+            tw = text_width(draw, gtime, font_game)
+            draw.text((tbl_right - tw, row_y), gtime, font=font_game, fill=gcolor)
+
+        bar_y = cy + ch - 20
+        bar_x = tbl_left
+        bar_h = 8
+        pct = clamp_ratio(totals[idx] / max_total_minutes) if totals[idx] is not None and max_total_minutes > 0 else None
+        pct_str = f"{round(pct * 100)}%" if pct is not None else ""
+        pct_slot_w = max(text_width(draw, "100%", font_pct), text_width(draw, pct_str, font_pct)) if pct_str else 0
+        bar_w = max(48, (tbl_right - tbl_left) - (pct_slot_w + 10 if pct_slot_w else 0))
+        _draw_glass_segment_bar(
+            canvas,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            display_games,
+            [game["color"] for game in display_games],
+            max_total=max_total_minutes, player_minutes=totals[idx] if pct is not None else 0.0,
+        )
+        if pct_str:
+            draw.text(
+                (tbl_right, bar_y + bar_h / 2),
+                pct_str,
+                font=font_pct,
+                fill=TEXT_SUBTLE,
+                anchor="rm",
+            )
+
+    draw_version_watermark(canvas, version, right_pad=8, bottom_pad=4)
+    return encode_png(canvas.convert("RGB"))
+
+
+async def render_rank_image(data_dir, rank_data, period_label, font_path=None, proxy=None, cover_fetcher=None, avatar_frame_paths=None, style="classic", version=None):
+    """Fetch assets asynchronously; draw and encode in the bounded worker."""
+    ranks = list(islice(rank_data or (), MAX_PLAYERS))
+    limit = asyncio.Semaphore(4)
+
+    async def assets(player):
+        async with limit:
+            top_game_id = player.get("top_game_id")
+            return await asyncio.gather(
+                _fetch_avatar(player.get("avatar_url"), data_dir, player["sid"], proxy=proxy),
+                cover_fetcher(top_game_id) if cover_fetcher and top_game_id else _async_none(),
+                return_exceptions=True,
+            )
+
+    fetched = await asyncio.gather(*(assets(player) for player in ranks))
+    avatars, covers = zip(*fetched) if fetched else ((), ())
+    for result in (*avatars, *covers):
+        if isinstance(result, RenderBusyError):
+            raise result
+    if normalize_render_style(style, default="classic") == STYLE_GLASS:
+        return await run_render(_render_rank_glass, ranks, period_label, avatars, covers, font_path, avatar_frame_paths, version)
+    return await run_render(_render_rank_classic, ranks, period_label, avatars, covers, font_path, avatar_frame_paths)
+
+
+def _render_rank_classic(rank_data, period_label, avatars, covers, font_path, avatar_frame_paths):
     font_title = _get_bold_font(font_path, 28)       # 标题加粗放大
     font_subtitle = _get_font(font_path, 14)
     font_rank = _get_bold_font(font_path, 26)        # 排名序号加粗
@@ -292,7 +535,6 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
     font_game = _get_font(font_path, 14)             # 游戏列表表格
     font_small = _get_font(font_path, 11)
 
-    rank_data = rank_data[:MAX_PLAYERS]
     n = len(rank_data)
     prepared_games = [
         _prepare_display_games(player.get("games", [])) for player in rank_data
@@ -300,7 +542,7 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
 
     if n == 0:
         height = 200
-        img = Image.new('RGBA', (WIDTH, height), BG_TOP)
+        img = Image.new('RGBA', require_target_size((WIDTH, height)), BG_TOP)
         draw = ImageDraw.Draw(img)
         for y in range(height):
             ratio = y / max(1, height - 1)
@@ -308,7 +550,7 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
             g = int(BG_TOP[1] * (1 - ratio) + BG_BOTTOM[1] * ratio)
             b = int(BG_TOP[2] * (1 - ratio) + BG_BOTTOM[2] * ratio)
             draw.line([(0, y), (WIDTH, y)], fill=(r, g, b))
-        title = f"{period_label}游戏时长排行榜"
+        title = truncate_line(draw, f"{str(period_label)[:256]}游戏时长排行榜", font_title, WIDTH - 2 * CARD_MARGIN - 24)
         bbox = draw.textbbox((0, 0), title, font=font_title)
         draw.text(((WIDTH - bbox[2] + bbox[0]) // 2, 40), title, font=font_title, fill=(255, 255, 255))
         draw.text((WIDTH // 2 - 60, 90), "暂无游玩记录", font=font_subtitle, fill=(143, 152, 160))
@@ -318,8 +560,9 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
 
     header_h = 80
     card_area_top = header_h + CARD_MARGIN
-    total_min = sum(p["total_minutes"] for p in rank_data)
-    max_total_minutes = rank_data[0]["total_minutes"] if rank_data else 0  # Top1总时长作为进度条100%基准
+    totals = [_minutes(p.get("total_minutes")) for p in rank_data]
+    total_min = sum(value for value in totals if value is not None) if any(value is not None for value in totals) else None
+    max_total_minutes = totals[0] or 0  # Top1 作为 100% 基准
     # 按完整游戏明细动态计算卡片高度，避免隐藏玩家的其他游戏。
     card_heights = []
     for idx, _player in enumerate(rank_data):
@@ -338,7 +581,7 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
         card_offsets.append(card_offsets[-1] + ch + CARD_GAP)
 
     # 1. 渐变背景
-    img = Image.new('RGBA', (WIDTH, height), BG_TOP)
+    img = Image.new('RGBA', require_target_size((WIDTH, height)), BG_TOP)
     draw = ImageDraw.Draw(img)
     for y in range(height):
         ratio = y / max(1, height - 1)
@@ -348,27 +591,13 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
         draw.line([(0, y), (WIDTH, y)], fill=(r, g, b))
 
     # 2. 标题栏（加粗放大）
-    title = f"{period_label}游戏时长排行榜"
+    title = truncate_line(draw, f"{str(period_label)[:256]}游戏时长排行榜", font_title, WIDTH - 2 * CARD_MARGIN - 24)
     bbox = draw.textbbox((0, 0), title, font=font_title)
     draw.text(((WIDTH - bbox[2] + bbox[0]) // 2, 14), title, font=font_title, fill=(255, 255, 255))
     today_str = datetime.now().strftime("%Y/%m/%d")
     subtitle = f"{today_str} · 共 {n} 位玩家 · 合计 {_format_hours(total_min)}"
     bbox2 = draw.textbbox((0, 0), subtitle, font=font_subtitle)
     draw.text(((WIDTH - bbox2[2] + bbox2[0]) // 2, 50), subtitle, font=font_subtitle, fill=(143, 152, 160))
-
-    # 3. 并发获取头像
-    avatar_tasks = [_fetch_avatar(p.get("avatar_url"), data_dir, p["sid"], proxy=proxy) for p in rank_data]
-    avatars = await asyncio.gather(*avatar_tasks, return_exceptions=True)
-
-    # 4. 获取每个玩家主玩游戏封面（取时长最高的游戏）
-    cover_tasks = []
-    for p in rank_data:
-        top_game_id = p.get("top_game_id")
-        if cover_fetcher and top_game_id:
-            cover_tasks.append(cover_fetcher(top_game_id))
-        else:
-            cover_tasks.append(_async_none())
-    covers = await asyncio.gather(*cover_tasks, return_exceptions=True)
 
     # 5. 绘制每个玩家卡片
     for idx, player in enumerate(rank_data):
@@ -393,7 +622,7 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
         # 头像（增大至72px）
         avatar_x = cx + 60
         avatar_y = cy + 14
-        avatar = avatars[idx] if not isinstance(avatars[idx], Exception) else None
+        avatar = load_image_rgba(avatars[idx])
         if avatar and not isinstance(avatar, Exception):
             try:
                 avatar = avatar.resize((AVATAR_SIZE, AVATAR_SIZE), Image.LANCZOS)
@@ -406,7 +635,7 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
                         frame_path = avatar_frame_paths[player["sid"]]
                         frame_size = AVATAR_SIZE + 12
                         frame_offset = (frame_size - AVATAR_SIZE) // 2
-                        frame_img = Image.open(frame_path).convert("RGBA").resize((frame_size, frame_size), Image.LANCZOS)
+                        frame_img = load_image_rgba(frame_path).resize((frame_size, frame_size), Image.LANCZOS)
                         frame_img_rgba = frame_img.copy()
                         img.alpha_composite(frame_img_rgba, (avatar_x - frame_offset, avatar_y - frame_offset))
                     except Exception as e:
@@ -422,15 +651,14 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
         draw.text((name_x, cy + 16), player_name, font=font_name, fill=(255, 255, 255))
 
         # 总时长（金色醒目）
-        draw.text((name_x, cy + 44), f"总时长 {_format_hours(player['total_minutes'])}", font=font_time, fill=(255, 200, 60))
+        draw.text((name_x, cy + 44), f"总时长 {_format_hours(totals[idx])}", font=font_time, fill=(255, 200, 60))
 
         # 横版封面（右侧）
-        cover_path = covers[idx] if not isinstance(covers[idx], Exception) else None
+        cover_img = load_image_rgba(covers[idx])
         cover_x = cx + cw - COVER_W - 16
         cover_y = cy + 14
-        if cover_path and os.path.exists(cover_path):
+        if cover_img is not None:
             try:
-                cover_img = Image.open(cover_path).convert("RGBA")
                 cover_img = cover_img.resize((COVER_W, COVER_H), Image.LANCZOS)
                 cmask = Image.new("L", (COVER_W, COVER_H), 0)
                 ImageDraw.Draw(cmask).rounded_rectangle((0, 0, COVER_W, COVER_H), radius=6, fill=255)
@@ -458,7 +686,8 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
             row_y = cy + TABLE_TOP + row_i * TABLE_ROW_H
             # 游戏名左对齐（截断 + 对应颜色）
             truncated = _truncate_text(draw, gname, font_game, name_max_w)
-            draw.text((tbl_left, row_y), truncated, font=font_game, fill=gcolor)
+            draw_text_clipped(img, (tbl_left - 1, row_y, tbl_left + name_max_w, row_y + TABLE_ROW_H),
+                              (tbl_left, row_y), truncated, font_game, fill=gcolor)
             # 时长右对齐（同色）
             time_bbox = draw.textbbox((0, 0), gtime, font=font_game)
             time_x = tbl_right - (time_bbox[2] - time_bbox[0])
@@ -474,14 +703,13 @@ async def render_rank_image(data_dir, rank_data, period_label, font_path=None, p
         # 100%灰色背景条（作为满格基准）
         draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=bar_h//2, fill=(50, 55, 65, 255))
         # 实际填充进度条
+        pct = clamp_ratio(totals[idx] / max_total_minutes) if totals[idx] is not None and max_total_minutes > 0 else None
         fill_w, _, _ = _draw_segment_bar(
             draw, bar_x, bar_y, bar_w, bar_h, bar_games, bar_colors,
-            max_total=max_total_minutes,
+            max_total=max_total_minutes, player_minutes=totals[idx] if pct is not None else 0.0,
         )
-        # 百分比（Top1=100%）
-        if max_total_minutes > 0:
-            pct = round(player["total_minutes"] / max_total_minutes * 100)
-            pct_text = f"{pct}%"
+        if pct is not None:
+            pct_text = f"{round(pct * 100)}%"
             extra = (font_path,) if font_path else ()
             font_pct = load_truetype("NotoSansHans-Regular.otf", 13, fallbacks=extra)
             draw.text((bar_x + fill_w + 8, bar_y - 2), pct_text, font=font_pct, fill=(180, 190, 200))

@@ -5,10 +5,13 @@ from typing import List, Optional, Tuple
 
 from ...domain.ranking.push_scopes import build_rank_push_scopes
 from ...presentation.renderers.game_start import get_avatar_frame_path, get_avatar_frame_url
+from ...presentation.renderers.glass_theme import resolve_plugin_style
 from ...presentation.renderers.rank import render_rank_image
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import is_sendable_group_session, is_valid_group_id
+from ...shared.utils.notify_session import (
+    group_notification_target, group_transport_block_reason, is_valid_group_id, notification_adapter,
+)
 
 
 def parse_rank_period(period: str = "") -> Tuple[int, str]:
@@ -101,8 +104,11 @@ class RankViewService:
                 avatar_frame_paths[sid] = frame_path
         return avatar_frame_paths
 
-    async def render_file(self, rank_data: List[dict], period_label: str) -> Optional[str]:
+    async def render_bytes(
+        self, rank_data: List[dict], period_label: str, *, style: Optional[str] = None,
+    ) -> Optional[bytes]:
         plugin = self._plugin
+        effective_style = resolve_plugin_style(getattr(plugin, "config", None), override=style)
         avatar_frame_paths = await self.collect_frames(rank_data)
 
         async def cover_fetcher(gameid):
@@ -117,22 +123,35 @@ class RankViewService:
             proxy=plugin.proxy,
             cover_fetcher=cover_fetcher,
             avatar_frame_paths=avatar_frame_paths,
+            style=effective_style,
+            version=getattr(plugin, "_plugin_version", None),
         )
-        if not img_bytes:
+        return img_bytes or None
+
+    async def render_file(
+        self, rank_data: List[dict], period_label: str, *, style: Optional[str] = None,
+    ) -> Optional[str]:
+        return self._write_image(await self.render_bytes(rank_data, period_label, style=style))
+
+    @staticmethod
+    def _write_image(png: Optional[bytes]) -> Optional[str]:
+        if not png:
             return None
         with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            tmp.write(img_bytes)
+            tmp.write(png)
             return tmp.name
 
-    async def render_aggregated(
+    async def render_aggregated_bytes(
         self,
         *,
         days: int,
         period_label: str,
         group_id: Optional[str] = None,
         base_day_offset: int = 0,
-    ) -> Optional[str]:
+        style: Optional[str] = None,
+    ) -> Optional[bytes]:
         plugin = self._plugin
+        effective_style = resolve_plugin_style(getattr(plugin, "config", None), override=style)
         ranking = plugin.ranking_service
         rank_data = ranking.aggregate(
             days=days,
@@ -142,10 +161,21 @@ class RankViewService:
         if not rank_data:
             return None
         await self.enrich(rank_data, days=days, base_day_offset=base_day_offset)
-        tmp_path = await self.render_file(rank_data, period_label)
-        if not tmp_path:
+        png = await self.render_bytes(rank_data, period_label, style=effective_style)
+        if not png:
             raise RuntimeError("渲染图片失败")
-        return tmp_path
+        return png
+
+    async def render_aggregated(
+        self, *, days: int, period_label: str, group_id: Optional[str] = None,
+        base_day_offset: int = 0, style: Optional[str] = None,
+    ) -> Optional[str]:
+        """保留每日推送等待上传结束后清理的路径契约。"""
+        png = await self.render_aggregated_bytes(
+            days=days, period_label=period_label, group_id=group_id,
+            base_day_offset=base_day_offset, style=style,
+        )
+        return self._write_image(png)
 
     def configure_push(self, param: str, group_id: Optional[str] = None) -> "RankPushConfigResult":
         plugin = self._plugin
@@ -183,6 +213,8 @@ class RankViewService:
 
     async def push_daily(self) -> None:
         plugin = self._plugin
+        # 一轮推送的所有目标共享同一主题；下一轮重新读取设置。
+        round_style = resolve_plugin_style(getattr(plugin, "config", None))
         scopes = build_rank_push_scopes(
             getattr(plugin, "rank_push_groups", []),
             use_global_rank=getattr(plugin, "rank_push_all", False),
@@ -209,6 +241,7 @@ class RankViewService:
                             period_label="昨日",
                             group_id=data_group_id,
                             base_day_offset=-1,
+                            style=round_style,
                         )
                         if not tmp_path:
                             scope_label = (
@@ -229,10 +262,13 @@ class RankViewService:
                     continue
                 try:
                     session = getattr(plugin, "notify_sessions", {}).get(target_group_id)
-                    if not is_sendable_group_session(session):
-                        logger.warning(
-                            f"[排行榜] 群 {target_group_id} 未找到有效推送会话，跳过"
-                        )
+                    adapter = notification_adapter(getattr(plugin, "context", None), session)
+                    target = group_notification_target(session, adapter=adapter, group_id=target_group_id)
+                    if not target:
+                        logger.warning(f"[排行榜] 群 {target_group_id} 未找到有效推送会话，跳过")
+                        continue
+                    if group_transport_block_reason(adapter, target[1]):
+                        logger.warning("[排行榜] 跳过不受当前 SDK 支持的 QQ 官方群（群 OpenID 含下划线）")
                         continue
                     await self.send_rank_image(session, tmp_path)
                     logger.info(f"[排行榜] 已推送昨日排行榜到群 {target_group_id}")

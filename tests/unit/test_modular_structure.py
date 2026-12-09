@@ -16,37 +16,34 @@ class ModularStructureTests(unittest.TestCase):
 
         self.assertEqual(["Main"], [node.name for node in classes])
         self.assertEqual("SteamStatusMonitorV3", classes[0].bases[0].id)
-        extra = []
-        terminate = None
-        # 入口类允许存在的方法白名单：
-        # - terminate：AstrBot 只调用入口类 __dict__ 里的 terminate
-        # - steam_owned_games：LLM 工具注册桩必须留在入口模块，AstrBot 按
-        #   handler.__module__ 匹配插件路径绑定实例，放在 src/ 子模块会绑定失败
-        allowed_methods = {"terminate", "steam_owned_games"}
-        for node in classes[0].body:
-            if isinstance(node, (ast.Expr, ast.Pass)):
-                continue
-            if isinstance(node, ast.AsyncFunctionDef) and node.name in allowed_methods:
-                if node.name == "terminate":
-                    terminate = node
-                continue
-            extra.append(node)
-        self.assertEqual([], [type(node).__name__ for node in extra])
-        self.assertIsNotNone(
-            terminate,
-            "Main.terminate must live on the entry class; AstrBot only calls "
-            "terminate when it is present in star_cls_type.__dict__.",
+        body = classes[0].body
+        if ast.get_docstring(classes[0]) is not None:
+            body = body[1:]
+        self.assertTrue(all(isinstance(node, ast.AsyncFunctionDef) for node in body))
+        self.assertCountEqual([node.name for node in body], ["terminate", "steam_owned_games"])
+        methods = {node.name: node for node in body}
+
+        def assert_thin_forwarder(method, statement):
+            method_body = method.body[1:] if ast.get_docstring(method) is not None else method.body
+            self.assertEqual([ast.dump(x) for x in method_body],
+                             [ast.dump(x) for x in ast.parse(statement).body])
+
+        # AstrBot checks the entry class's __dict__, not inherited terminate.
+        assert_thin_forwarder(methods["terminate"], "await super().terminate()")
+        # LLM discovery binds by __module__. Keep the entry registration shim,
+        # but pass only the real positional event and the public tool arguments.
+        owned_games = methods["steam_owned_games"]
+        self.assertEqual([arg.arg for arg in owned_games.args.posonlyargs], ["self", "event"])
+        self.assertIsNotNone(owned_games.args.kwarg)
+        assert_thin_forwarder(
+            owned_games,
+            "return await SteamStatusMonitorV3.steam_owned_games("
+            "self, event, query=query, offset=offset, limit=limit)",
         )
-        self.assertTrue(
-            any(
-                isinstance(node, ast.Await)
-                and isinstance(node.value, ast.Call)
-                and isinstance(node.value.func, ast.Attribute)
-                and node.value.func.attr == "terminate"
-                for node in ast.walk(terminate)
-            ),
-            "Main.terminate must await super().terminate().",
-        )
+        registration = ast.parse(
+            'Main.steam_owned_games = filter.llm_tool(name="steam_owned_games")(Main.steam_owned_games)'
+        ).body[0]
+        self.assertIn(ast.dump(registration), [ast.dump(node) for node in tree.body])
         self.assertTrue(
             any(
                 node.module == "src.plugin.steam_status_monitor"
@@ -112,12 +109,13 @@ class ModularStructureTests(unittest.TestCase):
             "src/presentation/commands/ops.py",
             "src/presentation/web/admin_api.py",
             "src/presentation/renderers/game_start.py",
+            "src/presentation/renderers/glass_theme.py",
+            "src/presentation/renderers/presence.py",
             "src/presentation/renderers/image_crop.py",
             "src/presentation/renderers/superpower.py",
             "src/shared/paths.py",
             "assets/abilities.txt",
             "assets/fonts/manifest.json",
-            "assets/fonts/.gitkeep",
             "src/shared/fonts.py",
             "src/infrastructure/fonts/pack_service.py",
             "assets/images/missingcover.jpg",

@@ -2,7 +2,7 @@
 import os
 import re
 import sys
-from urllib.parse import urlsplit, urlunsplit
+import traceback
 
 try:
     from astrbot.api import logger as _astrbot_logger
@@ -49,6 +49,7 @@ _SENSITIVE_QUERY = re.compile(
     r"(?i)([?&](?:key|api_?key|apikey|token|access_token|secret|password)=)([^&#\s]+)"
 )
 _BEARER = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)(\S+)")
+_URL_USERINFO = re.compile(r"(?i)(\b(?:https?|socks[45]h?)://)[^/\s?#]+@")
 _registered_secrets = set()
 
 
@@ -73,15 +74,7 @@ def redact_sensitive(value):
     text = str(value)
     text = _SENSITIVE_QUERY.sub(r"\1******", text)
     text = _BEARER.sub(r"\1******", text)
-    try:
-        parsed = urlsplit(text)
-        if parsed.hostname and parsed.username is not None:
-            host = parsed.hostname
-            if parsed.port:
-                host = f"{host}:{parsed.port}"
-            text = urlunsplit((parsed.scheme, f"******:******@{host}", parsed.path, parsed.query, parsed.fragment))
-    except (TypeError, ValueError):
-        pass
+    text = _URL_USERINFO.sub(r"\1******:******@", text)
     for secret in sorted(_registered_secrets, key=len, reverse=True):
         text = text.replace(secret, "******")
     return text
@@ -92,8 +85,22 @@ class RedactingLogger:
         self._delegate = delegate
 
     def _log(self, level, message, *args, **kwargs):
-        clean_args = tuple(redact_sensitive(arg) for arg in args)
-        return getattr(self._delegate, level)(redact_sensitive(message), *clean_args, **kwargs)
+        text = str(message)
+        if args:
+            try:
+                text %= args
+            except (TypeError, ValueError, KeyError):
+                text = f"{text} {args}"
+        exc_info = kwargs.pop("exc_info", None)
+        if exc_info:
+            if isinstance(exc_info, BaseException):
+                exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+            elif not isinstance(exc_info, tuple):
+                exc_info = sys.exc_info()
+            if exc_info[0] is not None:
+                text += "\n" + "".join(traceback.format_exception(*exc_info)).rstrip()
+        # Never pass exc_info to the delegate: it would format the raw exception again.
+        return getattr(self._delegate, level)(redact_sensitive(text), **kwargs)
 
     def debug(self, message, *args, **kwargs):
         return self._log("debug", message, *args, **kwargs)
@@ -110,11 +117,7 @@ class RedactingLogger:
         return self._log("error", message, *args, **kwargs)
 
     def exception(self, message, *args, **kwargs):
-        method = getattr(self._delegate, "exception", None)
-        if method is not None:
-            clean_args = tuple(redact_sensitive(arg) for arg in args)
-            return method(redact_sensitive(message), *clean_args, **kwargs)
-        kwargs["exc_info"] = True
+        kwargs.setdefault("exc_info", True)
         return self._log("error", message, *args, **kwargs)
 
 

@@ -1,12 +1,46 @@
 import os
-import io
+from itertools import islice
 import math
+import time
+import hashlib
 import asyncio
 import httpx
 from PIL import Image, ImageDraw, ImageFont
 from ...shared.fonts import load_truetype
 from ...shared.paths import IMAGES_DIR
 from ...shared.logging import logger
+from ...shared.network import httpx_client_kwargs
+from ...shared.render_images import cache_image, contain_size, encode_png, require_target_size
+from ...shared.render_worker import RenderBusyError, run_render
+from .glass_theme import (
+    COLOR_AWAY,
+    COLOR_BUSY,
+    COLOR_OFFLINE,
+    COLOR_ONLINE,
+    COLOR_PLAYING,
+    PILL_DARK_FILL,
+    PILL_DARK_OUTLINE,
+    PILL_DARK_TEXT,
+    STYLE_GLASS,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SUBTLE,
+    draw_glass_panel,
+    draw_glass_pill,
+    draw_glowing_dot,
+    draw_text_soft_shadow,
+    draw_version_watermark,
+    fit_single_line,
+    load_glass_font,
+    load_image_rgba,
+    normalize_render_style,
+    paste_glowing_avatar,
+    paste_rounded_image,
+    prepare_blurred_backdrop,
+    render_aurora_canvas,
+    text_width,
+    truncate_line,
+)
 
 # ============ 样式参考 nonebot-plugin-steam-info 的 draw_friends_status ============
 WIDTH = 400
@@ -15,6 +49,7 @@ MEMBER_AVATAR_SIZE = 50
 MEMBER_AVATAR_X = 22          # 行内头像左上角 x
 MEMBER_AVATAR_Y = 8           # 行内头像左上角 y
 ROW_HEIGHT = 64
+MAX_LIST_ROWS = 60
 ROW_STEP = MEMBER_AVATAR_SIZE + 16  # 66，行与行之间留 2px 间隙
 SECTION_HEADER_H = 64
 SECTION_BOTTOM_PAD = 16
@@ -51,16 +86,25 @@ def _res(name):
 
 
 def _load_image(path, size=None):
-    if not path:
-        return None
-    try:
-        img = Image.open(path).convert('RGBA')
-        if size:
-            img = img.resize(size, Image.BICUBIC)
-        return img
-    except Exception as e:
-        logger.warning(f"[steam_list_render] 加载资源失败 {path}: {e}")
-        return None
+    image = load_image_rgba(path)
+    return image.resize(size, Image.Resampling.BICUBIC) if image is not None and size else image
+
+
+def _small_avatar(image):
+    if image is not None and max(image.size) > 200:
+        return image.resize(contain_size(image.size, (200, 200)), Image.Resampling.LANCZOS)
+    return image
+
+
+def _load_avatar(path):
+    return _small_avatar(load_image_rgba(path))
+
+
+def _cache_avatar(path, payload):
+    return _small_avatar(cache_image(path, payload))
+
+
+PARENT_AVATAR_REFRESH_TTL = 6 * 3600
 
 
 async def fetch_avatar(avatar_url, data_dir, sid, proxy=None):
@@ -70,19 +114,92 @@ async def fetch_avatar(avatar_url, data_dir, sid, proxy=None):
     os.makedirs(avatar_dir, exist_ok=True)
     path = os.path.join(avatar_dir, f"{sid}.jpg")
     if os.path.exists(path):
-        try:
-            return Image.open(path).convert("RGBA")
-        except Exception:
-            pass
+        cached = await run_render(_load_avatar, path)
+        if cached is not None:
+            return cached
     try:
-        async with httpx.AsyncClient(timeout=10, proxy=proxy) as client:
+        async with httpx.AsyncClient(timeout=10, **httpx_client_kwargs(proxy)) as client:
             resp = await client.get(avatar_url)
             if resp.status_code == 200:
-                with open(path, "wb") as f:
-                    f.write(resp.content)
-                return Image.open(io.BytesIO(resp.content)).convert("RGBA")
+                return await run_render(_cache_avatar, path, resp.content)
+    except RenderBusyError:
+        raise
     except Exception:
         pass
+    return None
+
+
+async def _try_download_cached_url(url_str: str, avatar_dir: str, *, proxy=None):
+    url_hash = hashlib.md5(url_str.encode("utf-8")).hexdigest()[:16]
+    cache_path = os.path.join(avatar_dir, f"parent_{url_hash}.jpg")
+    cache_exists = os.path.exists(cache_path)
+    need_refresh = True
+    if cache_exists:
+        if "qlogo.cn" in url_str:
+            try:
+                age = time.time() - os.path.getmtime(cache_path)
+                need_refresh = age >= PARENT_AVATAR_REFRESH_TTL
+            except OSError:
+                need_refresh = False
+        else:
+            # Steam CDN 头像 URL 自身包含图片哈希，URL 未变即无需重复下载
+            need_refresh = False
+
+    if cache_exists and not need_refresh:
+        cached = await run_render(_load_avatar, cache_path)
+        if cached is not None:
+            return cached
+
+    try:
+        async with httpx.AsyncClient(timeout=10, **httpx_client_kwargs(proxy)) as client:
+            resp = await client.get(url_str)
+            if resp.status_code == 200 and resp.content:
+                image = await run_render(_cache_avatar, cache_path, resp.content)
+                if image is not None:
+                    return image
+    except RenderBusyError:
+        raise
+    except Exception:
+        pass
+
+    return await run_render(_load_avatar, cache_path) if cache_exists else None
+
+
+async def fetch_parent_avatar(
+    avatar_url,
+    data_dir,
+    *,
+    proxy=None,
+    fallback_sid=None,
+    fallback_url=None,
+):
+    """获取列表顶栏发起者头像。
+
+    按 avatar_url 的摘要独立命名缓存文件（避免硬编码 parent.jpg 导致多人共用首个发起者头像）；
+    优先使用绑定的 Steam 头像（含本地 sid 缓存兜底），不可用或未绑定时回退至发起者自身 ID 头像。
+    """
+    avatar_dir = os.path.join(data_dir, "avatars")
+    os.makedirs(avatar_dir, exist_ok=True)
+
+    url_str = str(avatar_url or "").strip()
+    if url_str:
+        img = await _try_download_cached_url(url_str, avatar_dir, proxy=proxy)
+        if img is not None:
+            return img
+
+    sid_clean = str(fallback_sid or "").strip()
+    if sid_clean:
+        sid_cache = os.path.join(avatar_dir, f"{sid_clean}.jpg")
+        if os.path.exists(sid_cache):
+            image = await run_render(_load_avatar, sid_cache)
+            if image is not None:
+                return image
+
+    fb_str = str(fallback_url or "").strip()
+    if fb_str and fb_str != url_str:
+        img = await _try_download_cached_url(fb_str, avatar_dir, proxy=proxy)
+        if img is not None:
+            return img
     return None
 
 
@@ -137,13 +254,8 @@ def get_status_text(status):
         return "异常"
 
 
-_font_cache = {}
-
 def load_font(size, weight='regular', font_path=None):
     """加载字体：优先 MiSans（与 nonebot-plugin-steam-info 一致），缺失时回退 NotoSansHans / 传入 font_path / 系统字体"""
-    key = (size, weight, font_path)
-    if key in _font_cache:
-        return _font_cache[key]
     if weight == 'bold':
         primary, fallbacks = 'MiSans-Bold.ttf', ('NotoSansHans-Medium.otf',)
     elif weight == 'light':
@@ -151,26 +263,10 @@ def load_font(size, weight='regular', font_path=None):
     else:
         primary, fallbacks = 'MiSans-Regular.ttf', ('NotoSansHans-Regular.otf',)
     extra = (font_path,) if font_path else ()
-    font = load_truetype(primary, size, fallbacks=(*fallbacks, *extra))
-    _font_cache[key] = font
-    return font
+    return load_truetype(primary, size, fallbacks=(*fallbacks, *extra))
 
 
-def _fit_text(draw, text, font, max_w):
-    """文本超出 max_w 时截断并追加省略号"""
-    if max_w <= 0:
-        return ''
-    if draw.textlength(text, font=font) <= max_w:
-        return text
-    ell = '…'
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if draw.textlength(text[:mid] + ell, font=font) <= max_w:
-            lo = mid
-        else:
-            hi = mid - 1
-    return text[:lo] + ell
+_fit_text = truncate_line
 
 
 def draw_parent_status(parent_name, sub_text, fonts, parent_avatar=None):
@@ -250,17 +346,22 @@ def draw_friend_status(user, avatar, fonts, avatar_frame_paths=None):
     else:
         status_text = {'online': '在线', 'away': '离开', 'snooze': '打盹', 'busy': '忙碌'}.get(status, '在线')
     status_x = MEMBER_AVATAR_X + MEMBER_AVATAR_SIZE + 16
+    right2 = _fit_text(draw, right2, fonts['extra'], 126)
     if right2:
         right_w = int(draw.textlength(right2, font=fonts['extra']))
         draw.text((WIDTH - right_w - 12, 36), right2, font=fonts['extra'], fill=COUNT_COLOR)
         status_text = _fit_text(draw, status_text, fonts['status'], WIDTH - status_x - right_w - 12 - 12)
+    else:
+        status_text = _fit_text(draw, status_text, fonts['status'], WIDTH - status_x - 12)
     draw.text((status_x, 36), status_text, font=fonts['status'], fill=status_color)
 
     # 头像 + 头像框
     canvas.paste(avatar, (MEMBER_AVATAR_X, MEMBER_AVATAR_Y), avatar)
     if avatar_frame_paths and str(user.get('sid')) in avatar_frame_paths:
         try:
-            frame = Image.open(avatar_frame_paths[str(user['sid'])]).convert('RGBA')
+            frame = _load_image(avatar_frame_paths[str(user['sid'])])
+            if frame is None:
+                return canvas
             frame_size = MEMBER_AVATAR_SIZE + 8
             frame = frame.resize((frame_size, frame_size), Image.BICUBIC)
             fx = MEMBER_AVATAR_X - (frame_size - MEMBER_AVATAR_SIZE) // 2
@@ -284,14 +385,8 @@ def draw_section(title, rows, fonts, show_count=False):
     return canvas
 
 
-async def _render_steam_style(data_dir, user_list, font_path=None, proxy=None,
-                              avatar_frame_paths=None, covers=None,
-                              parent_name=None, parent_sub=None, parent_avatar_url=None):
-    """渲染 Steam 玩家状态列表图片（steam风格）
-
-    user_list 元素字段：sid/name/status/avatar_url/game/gameid/play_str/lastlogoff。
-    不渲染群名、玩家 SteamID 与下次轮询时间，不展示游戏封面（covers 参数保留兼容）。
-    """
+def _render_steam_style(user_list, avatars, parent_avatar, font_path, avatar_frame_paths, parent_name, parent_sub, total):
+    """Steam classic Friends layout; assets were fetched by the async entrypoint."""
     fonts = {
         'name':        load_font(20, 'bold', font_path),
         'title':       load_font(22, 'regular', font_path),
@@ -313,9 +408,6 @@ async def _render_steam_style(data_dir, user_list, font_path=None, proxy=None,
     offline = [u for u in user_list if u.get('status') == 'offline']
     error = [u for u in user_list if u.get('status') not in ('playing', 'online', 'busy', 'snooze', 'away', 'offline')]
 
-    # 头像批量下载（沿用本地缓存），失败时使用默认头像
-    tasks = [fetch_avatar(u.get('avatar_url'), data_dir, str(u.get('sid', '')), proxy=proxy) for u in user_list]
-    avatars = await asyncio.gather(*tasks)
     default_avatar = _load_image(_res('unknown_avatar.jpg'))
     av_map = {
         str(u.get('sid')): (av or default_avatar) if (av or default_avatar) is not None else Image.new('RGBA', (1, 1))
@@ -330,9 +422,8 @@ async def _render_steam_style(data_dir, user_list, font_path=None, proxy=None,
         parent_name = 'Steam 状态监控'
     if parent_sub is None:
         parent_sub = f"监控中 · {len(user_list)} 位玩家"
-    parent_avatar = None
-    if parent_avatar_url:
-        parent_avatar = await fetch_avatar(parent_avatar_url, data_dir, "parent", proxy=proxy)
+    if total > len(user_list):
+        parent_sub = f"显示 {len(user_list)}/{total} 位玩家 · {parent_sub}"
     banner = draw_parent_status(parent_name, parent_sub, fonts, parent_avatar=parent_avatar)
     search_bar = draw_friends_search(fonts)
 
@@ -348,7 +439,7 @@ async def _render_steam_style(data_dir, user_list, font_path=None, proxy=None,
 
     # 拼合图片（参照 nonebot-plugin-steam-info draw_friends_status）
     height = banner.height + search_bar.height + sum(s.height for s in sections)
-    canvas = Image.new('RGB', (WIDTH, height), BG_COLOR)
+    canvas = Image.new('RGB', require_target_size((WIDTH, height)), BG_COLOR)
     canvas.paste(banner.convert('RGB'), (0, 0))
     canvas.paste(search_bar, (0, banner.height))
     y = banner.height + search_bar.height
@@ -358,9 +449,7 @@ async def _render_steam_style(data_dir, user_list, font_path=None, proxy=None,
         if i != len(sections) - 1:
             ImageDraw.Draw(canvas).rectangle([0, y - 1, WIDTH, y], fill=DIVIDER_COLOR)
 
-    buf = io.BytesIO()
-    canvas.save(buf, format='PNG')
-    return buf.getvalue()
+    return encode_png(canvas)
 
 
 # ============ 旧版卡片风格（enable_steam_style 关闭时使用） ============
@@ -395,8 +484,7 @@ def make_status_gradient(card_w, card_h, status_color, status):
         alpha = int(GRADIENT_ALPHA_START * ratio)
         if alpha <= 0:
             continue
-        for y in range(card_h):
-            overlay.putpixel((x, y), (r, g, b, alpha))
+        overlay.paste((r, g, b, alpha), (x, 0, x + 1, card_h))
     # 圆角裁剪：mask 与渐变原有 alpha 合并，保留渐变值且裁剪为圆角
     alpha = overlay.getchannel('A')
     mask = Image.new("L", (card_w, card_h), 0)
@@ -406,9 +494,8 @@ def make_status_gradient(card_w, card_h, status_color, status):
     return overlay
 
 
-async def _render_card_style(data_dir, user_list, font_path=None, proxy=None,
-                             avatar_frame_paths=None, covers=None):
-    """旧版卡片风格渲染（原 render_steam_list_image 实现）"""
+def _render_card_style(user_list, avatars, font_path, avatar_frame_paths, covers, total):
+    """Original classic V3 card layout."""
     extra = (font_path,) if font_path else ()
     font_title = load_truetype("NotoSansHans-Regular.otf", 28, fallbacks=extra)
     font_name = load_truetype("NotoSansHans-Regular.otf", 22, fallbacks=extra)
@@ -419,7 +506,7 @@ async def _render_card_style(data_dir, user_list, font_path=None, proxy=None,
     n = len(user_list)
     width = 600
     height = CARD_MARGIN + n * (CARD_HEIGHT + CARD_GAP) + CARD_MARGIN + 50
-    img = Image.new('RGBA', (width, height), STEAM_BG_TOP)
+    img = Image.new('RGBA', require_target_size((width, height)), STEAM_BG_TOP)
     draw = ImageDraw.Draw(img)
     # 渐变背景
     for y in range(height):
@@ -433,8 +520,6 @@ async def _render_card_style(data_dir, user_list, font_path=None, proxy=None,
     title_bbox = draw.textbbox((0,0), title, font=font_title)
     draw.text(((width-title_bbox[2]+title_bbox[0])//2, 12), title, font=font_title, fill=(255,255,255))
     # 卡片
-    tasks = [fetch_avatar(u['avatar_url'], data_dir, u['sid'], proxy=proxy) for u in user_list]
-    avatars = await asyncio.gather(*tasks)
     for idx, user in enumerate(user_list):
         top = CARD_MARGIN + idx * (CARD_HEIGHT + CARD_GAP) + 50
         left = CARD_MARGIN
@@ -460,7 +545,7 @@ async def _render_card_style(data_dir, user_list, font_path=None, proxy=None,
                     frame_path = avatar_frame_paths[user["sid"]]
                     frame_size = AVATAR_SIZE + 12
                     frame_offset = (frame_size - AVATAR_SIZE) // 2
-                    frame_img = Image.open(frame_path).convert("RGBA").resize((frame_size, frame_size), Image.LANCZOS)
+                    frame_img = load_image_rgba(frame_path).resize((frame_size, frame_size), Image.LANCZOS)
                     frame_x = 18 - frame_offset
                     frame_y = (CARD_HEIGHT-AVATAR_SIZE)//2 - frame_offset
                     card.alpha_composite(frame_img, (frame_x, frame_y))
@@ -469,21 +554,22 @@ async def _render_card_style(data_dir, user_list, font_path=None, proxy=None,
         # 顺序：玩家名（游戏时浅绿色），在线状态/游戏名（深绿色），上次在线/已游玩时间
         name_x = 18+AVATAR_SIZE+18
         name_y = 18
+        limit = width - 2 * CARD_MARGIN - name_x - (COVER_LIST_W + 28 if covers and user.get('sid') in covers else 18)
         # 玩家名颜色
         if user['status'] == 'playing':
             name_color = (227,255,194)
         else:
             name_color = get_name_color(user['status'])
-        card_draw.text((name_x, name_y), user['name'], font=font_name, fill=name_color)
+        card_draw.text((name_x, name_y), truncate_line(card_draw, user['name'], font_name, limit), font=font_name, fill=name_color)
         # 在线状态/游戏名
         status_y = name_y + 28
         info_y = status_y  # 默认值，online/away/snooze/busy/offline无play_str时回退
         if user['status'] == 'playing':
             # 游戏名深绿色
-            card_draw.text((name_x, status_y), f"正在玩：{user['game']}", font=font_game, fill=(131,175,80))
+            card_draw.text((name_x, status_y), truncate_line(card_draw, f"正在玩：{user['game']}", font_game, limit), font=font_game, fill=(131,175,80))
             # 已游玩时间
             info_y = status_y + 26
-            card_draw.text((name_x, info_y), f"时长：{user['play_str']}", font=font_small, fill=(180,220,180))
+            card_draw.text((name_x, info_y), truncate_line(card_draw, f"时长：{user['play_str']}", font_small, limit), font=font_small, fill=(180,220,180))
         elif user['status'] in ('online', 'away', 'snooze', 'busy'):
             # 其它在线状态
             card_draw.text((name_x, status_y), get_status_text(user['status']), font=font_game, fill=get_status_color(user['status']))
@@ -492,23 +578,23 @@ async def _render_card_style(data_dir, user_list, font_path=None, proxy=None,
             # 离线状态白色
             card_draw.text((name_x, status_y), "离线", font=font_game, fill=(255,255,255))
             info_y = status_y + 26
-            card_draw.text((name_x, info_y), user['play_str'], font=font_small, fill=(180,180,180))
+            card_draw.text((name_x, info_y), truncate_line(card_draw, user['play_str'], font_small, limit), font=font_small, fill=(180,180,180))
         elif user['status'] == 'error':
             card_draw.text((name_x, status_y), "异常", font=font_game, fill=(255,120,120))
             info_y = status_y + 26
-            card_draw.text((name_x, info_y), user['play_str'], font=font_small, fill=(255,120,120))
+            card_draw.text((name_x, info_y), truncate_line(card_draw, user['play_str'], font_small, limit), font=font_small, fill=(255,120,120))
         # 群号 + SteamID（alllist专用）
         sid_y = info_y + 22 if (user.get('play_str') or user['status'] != 'error') else status_y + 24
         if user.get('group_id'):
-            card_draw.text((name_x, sid_y), f"群: {user['group_id']} | {user['sid']}", font=font_small, fill=(120,140,160))
+            card_draw.text((name_x, sid_y), truncate_line(card_draw, f"群: {user['group_id']} | {user['sid']}", font_small, limit), font=font_small, fill=(120,140,160))
         # 下次轮询时间
         if user.get('poll_str'):
             poll_y = sid_y + 18
-            card_draw.text((name_x, poll_y), user['poll_str'], font=font_small, fill=(100,120,140))
+            card_draw.text((name_x, poll_y), truncate_line(card_draw, user['poll_str'], font_small, limit), font=font_small, fill=(100,120,140))
         # 游戏竖版封面（右侧）
         if covers and user.get('sid') in covers:
             try:
-                cover_img = Image.open(covers[user['sid']]).convert('RGBA')
+                cover_img = load_image_rgba(covers[user['sid']])
                 cw, ch = COVER_LIST_W, COVER_LIST_H
                 cover_img = cover_img.resize((cw, ch), Image.LANCZOS)
                 cx = width-2*CARD_MARGIN - cw - 18
@@ -521,31 +607,365 @@ async def _render_card_style(data_dir, user_list, font_path=None, proxy=None,
         img.alpha_composite(card, (left, top))
     # 统计
     stat_str = f"在线: {sum(1 for u in user_list if u['status'] in ('playing','online','away','snooze','busy'))} / 总数: {len(user_list)}"
+    if total > n:
+        draw.text((CARD_MARGIN, height - 36), f"显示 {n}/{total} 位玩家", font=font_small, fill=(180,220,255))
     draw.text((width-220, height-36), stat_str, font=font_small, fill=(180,220,255))
     # 输出
-    img = img.convert("RGB")
-    buf = io.BytesIO()
-    img.save(buf, format='PNG')
-    return buf.getvalue()
+    return encode_png(img.convert("RGB"))
+
+
+def _glass_status_meta(status):
+    mapping = {
+        "playing": (COLOR_PLAYING, (104, 224, 110, 175), "正在游玩"),
+        "online": (COLOR_ONLINE, (96, 198, 255, 170), "在线"),
+        "busy": (COLOR_BUSY, (255, 110, 110, 165), "忙碌"),
+        "away": (COLOR_AWAY, (172, 138, 255, 160), "离开"),
+        "snooze": (COLOR_AWAY, (172, 138, 255, 160), "打盹"),
+        "offline": (COLOR_OFFLINE, (158, 172, 190, 135), "离线"),
+    }
+    return mapping.get(status, ((230, 112, 112), (230, 100, 100, 160), "异常"))
+
+
+def _render_glass_style(users, user_avatars, parent_avatar, font_path, avatar_frame_paths, covers,
+                        parent_name, parent_sub, parent_avatar_sid, version, total):
+    """Glass list layouts share prefetched material with the classic layouts."""
+    width = 540
+    pad_x = 18
+    pad_top = 18
+    inner_w = width - pad_x * 2
+
+    gaming = [u for u in users if u.get("status") == "playing"]
+    online = [u for u in users if u.get("status") in ("online", "busy", "snooze", "away")]
+    online.sort(key=lambda u: {"online": 0, "busy": 1, "snooze": 2, "away": 3}.get(u.get("status"), 9))
+    offline = [u for u in users if u.get("status") == "offline"]
+    errors = [u for u in users if u.get("status") not in ("playing", "online", "busy", "snooze", "away", "offline")]
+
+    sections = []
+    if gaming:
+        sections.append(("游戏中", gaming, COLOR_PLAYING))
+    if online:
+        sections.append(("在线好友", online, COLOR_ONLINE))
+    if offline:
+        sections.append(("离线", offline, COLOR_OFFLINE))
+    if errors:
+        sections.append(("异常", errors, COLOR_BUSY))
+
+    has_admin_meta = any(u.get("group_id") or u.get("poll_str") for u in users)
+    row_h = 84 if has_admin_meta else 72
+    row_gap = 9
+    sec_hdr_h = 34
+    sec_gap = 12
+    banner_h = 88
+
+    body_h = 0
+    if sections:
+        for _title, group_users, _col in sections:
+            body_h += sec_hdr_h + len(group_users) * row_h + max(0, len(group_users) - 1) * row_gap + sec_gap
+        body_h -= sec_gap
+    else:
+        body_h = 76
+
+    total_h = pad_top + banner_h + 16 + body_h + 26
+
+    av_map = {
+        str(u.get("sid")): (None if isinstance(av, BaseException) else av)
+        for u, av in zip(users, user_avatars)
+    }
+    if parent_avatar is None and parent_avatar_sid:
+        parent_avatar = av_map.get(str(parent_avatar_sid))
+
+    canvas = render_aurora_canvas(
+        width,
+        total_h,
+        accent_primary=(58, 166, 228),
+        accent_secondary=(48, 158, 148),
+    )
+    blurred_bg = prepare_blurred_backdrop(canvas, blur_radius=20)
+
+    font_sec = load_glass_font(15, weight="bold", font_path=font_path)
+    font_name = load_glass_font(18, weight="bold", font_path=font_path)
+    font_status = load_glass_font(14, weight="regular", font_path=font_path)
+    font_meta = load_glass_font(12, weight="regular", font_path=font_path)
+    font_pill = load_glass_font(12, weight="bold", font_path=font_path)
+
+    # 1. 顶部总览毛玻璃横幅
+    bx0, by0 = pad_x, pad_top
+    bx1, by1 = width - pad_x, pad_top + banner_h
+    draw_glass_panel(
+        canvas,
+        (bx0, by0, bx1, by1),
+        radius=16,
+        tint=(212, 240, 255, 20),
+        sheen_top_alpha=34,
+        shadow=True,
+        preblurred_bg=blurred_bg,
+    )
+    paste_glowing_avatar(
+        canvas,
+        parent_avatar,
+        (bx0 + 16, by0 + (banner_h - 56) // 2),
+        56,
+        circle=True,
+        halo_color=(116, 208, 255, 160),
+        halo_blur=7,
+    )
+
+    draw = ImageDraw.Draw(canvas)
+    online_total = len(gaming) + len(online)
+    offline_total = len(offline)
+    error_total = len(errors)
+    stat_badge = f"在线 {online_total} / {len(users)}"
+    pill_bbox = draw.textbbox((0, 0), stat_badge, font=font_pill)
+    stat_pw = max(1, int(pill_bbox[2] - pill_bbox[0])) + 22
+    pill_x = bx1 - stat_pw - 16
+    pill_y = by0 + 17
+    _, pill_h = draw_glass_pill(
+        canvas,
+        (pill_x, pill_y),
+        stat_badge,
+        font_pill,
+        text_color=PILL_DARK_TEXT,
+        fill=PILL_DARK_FILL,
+        outline=PILL_DARK_OUTLINE,
+        pad_x=11,
+        pad_y=4,
+    )
+
+    hdr_title = str(parent_name or "Steam 状态监控")
+    if parent_sub:
+        hdr_sub = str(parent_sub)
+    else:
+        sub_parts = [
+            f"游戏中 {len(gaming)} 人",
+            f"闲置在线 {len(online)} 人",
+            f"离线 {offline_total} 人",
+        ]
+        if error_total:
+            sub_parts.append(f"异常 {error_total} 人")
+        hdr_sub = " · ".join(sub_parts)
+
+    if total > len(users):
+        hdr_sub = f"显示 {len(users)}/{total} 位玩家 · {hdr_sub}"
+
+    htx = bx0 + 16 + 56 + 16
+    hdr_max_w = max(110, pill_x - 12 - htx)
+    fitted_hdr, font_hdr = fit_single_line(
+        draw, hdr_title, hdr_max_w, sizes=(20, 18, 16), weight="bold", font_path=font_path
+    )
+    draw.text((htx, by0 + 17), fitted_hdr, font=font_hdr, fill=TEXT_PRIMARY)
+
+    # 胶囊上移与主标题同行后，副标题置于胶囊下方安全净空处，整行可用宽度不再与胶囊冲突
+    sub_y = max(by0 + 50, pill_y + pill_h + 8)
+    sub_max_w = max(140, bx1 - 16 - htx)
+    fitted_sub, font_sub = fit_single_line(
+        draw, hdr_sub, sub_max_w, sizes=(14, 13, 12), weight="regular", font_path=font_path
+    )
+    draw.text(
+        (htx, sub_y),
+        fitted_sub,
+        font=font_sub,
+        fill=TEXT_SUBTLE,
+    )
+
+    # 2. 各状态分组与玩家毛玻璃卡片
+    cy = by1 + 16
+    if not sections:
+        draw_glass_panel(
+            canvas,
+            (bx0, cy, bx1, cy + 68),
+            radius=14,
+            tint=(212, 238, 255, 18),
+            shadow=False,
+            preblurred_bg=blurred_bg,
+        )
+        draw.text((width / 2, cy + 34), "暂无监控玩家", font=font_status, fill=TEXT_SUBTLE, anchor="mm")
+    else:
+        for sec_title, group_users, sec_col in sections:
+            draw_glowing_dot(canvas, (bx0 + 8, cy + 15), sec_col, (*sec_col, 180), core_radius=3, glow_radius=7)
+            draw_text_soft_shadow(
+                canvas,
+                (bx0 + 20, cy + 5),
+                sec_title,
+                font_sec,
+                fill=TEXT_PRIMARY,
+                alpha=125,
+                blur=1.2,
+                dy=1,
+            )
+            cnt_x = bx0 + 24 + text_width(draw, sec_title, font_sec)
+            draw_text_soft_shadow(
+                canvas,
+                (cnt_x, cy + 7),
+                f"({len(group_users)})",
+                font_meta,
+                fill=TEXT_SUBTLE,
+                alpha=115,
+                blur=1.0,
+                dy=1,
+            )
+            cy += sec_hdr_h
+
+            for idx, user in enumerate(group_users):
+                rx0, ry0 = bx0, cy
+                rx1, ry1 = bx1, cy + row_h
+                st = user.get("status")
+                dot_col, glow_col, st_label = _glass_status_meta(st)
+
+                border_hi = (
+                    (192, 250, 184, 145)
+                    if st == "playing"
+                    else (255, 255, 255, 108)
+                    if st in ("online", "busy", "away", "snooze")
+                    else (225, 240, 255, 72)
+                )
+                draw_glass_panel(
+                    canvas,
+                    (rx0, ry0, rx1, ry1),
+                    radius=13,
+                    tint=(212, 242, 255, 22) if st != "offline" else (196, 222, 246, 14),
+                    sheen_top_alpha=28 if st != "offline" else 16,
+                    border_highlight=border_hi,
+                    border_muted=(84, 126, 160, 44),
+                    border_width=1.15,
+                    shadow=False,
+                    preblurred_bg=blurred_bg,
+                )
+
+                sid_str = str(user.get("sid") or "")
+                av_sz = 48
+                avx = rx0 + 14
+                avy = ry0 + (row_h - av_sz) // 2
+                frame_path = (avatar_frame_paths or {}).get(sid_str)
+                paste_glowing_avatar(
+                    canvas,
+                    av_map.get(sid_str),
+                    (avx, avy),
+                    av_sz,
+                    circle=True,
+                    halo_color=glow_col if st != "offline" else (130, 155, 180, 75),
+                    halo_blur=6,
+                    avatar_frame=frame_path,
+                )
+
+                # 右侧封面缩略图（仅正在游戏且存在封面时渲染）
+                right_limit = rx1 - 14
+                cover_path = (covers or {}).get(sid_str) if st == "playing" else None
+                if cover_path:
+                    cw, ch = 40, row_h - 16
+                    cx0 = rx1 - 14 - cw
+                    cy0 = ry0 + 8
+                    paste_rounded_image(
+                        canvas,
+                        load_image_rgba(cover_path),
+                        (cx0, cy0, cx0 + cw, cy0 + ch),
+                        radius=6,
+                        fit_mode="cover",
+                        placeholder_text=None,
+                    )
+                    right_limit = cx0 - 12
+
+                # 右侧游玩时长胶囊
+                play_str = str(user.get("play_str") or "").strip()
+                if st == "playing" and play_str:
+                    play_badge = truncate_line(draw, play_str, font_meta, 118)
+                    pw = text_width(draw, play_badge, font_meta) + 18
+                    draw_glass_pill(
+                        canvas,
+                        (right_limit - pw, ry0 + 13),
+                        play_badge,
+                        font_meta,
+                        text_color=(194, 246, 166, 240),
+                        fill=(34, 78, 46, 115),
+                        outline=(138, 220, 120, 90),
+                        pad_x=9,
+                        pad_y=2,
+                    )
+                    name_right_limit = right_limit - pw - 8
+                else:
+                    name_right_limit = right_limit
+
+                raw_name = str(user.get("name") or "")
+                disp_name = raw_name if raw_name and raw_name != sid_str else (raw_name or "未知玩家")
+                ntx = avx + av_sz + 14
+                name_text = truncate_line(draw, disp_name, font_name, max(80, name_right_limit - ntx))
+                name_top = ry0 + (10 if has_admin_meta else 13)
+                name_col = TEXT_PRIMARY if st != "offline" else (206, 214, 224, 240)
+                draw.text((ntx, name_top), name_text, font=font_name, fill=name_col)
+
+                # 第二行：状态或游戏名
+                st_y = name_top + 25
+                if st == "playing":
+                    detail_text = f"正在玩 · {user.get('game') or '未知游戏'}"
+                elif st in ("offline", "error") and play_str:
+                    detail_text = play_str
+                else:
+                    detail_text = st_label
+                detail_fitted = truncate_line(draw, detail_text, font_status, max(80, right_limit - ntx))
+                detail_col = (176, 242, 150, 255) if st == "playing" else (*dot_col, 244)
+                draw.text((ntx, st_y), detail_fitted, font=font_status, fill=detail_col)
+
+                # 第三行（仅 alllist 传入群号/下次轮询信息时展示）
+                if has_admin_meta:
+                    meta_parts = []
+                    if user.get("group_id"):
+                        meta_parts.append(f"群 {user['group_id']}")
+                    if sid_str:
+                        meta_parts.append(sid_str)
+                    if user.get("poll_str"):
+                        meta_parts.append(str(user["poll_str"]))
+                    if meta_parts:
+                        meta_line = truncate_line(draw, " · ".join(meta_parts), font_meta, max(80, right_limit - ntx))
+                        draw.text((ntx, st_y + 20), meta_line, font=font_meta, fill=TEXT_MUTED)
+
+                cy += row_h + (row_gap if idx < len(group_users) - 1 else 0)
+            cy += sec_gap
+
+    draw_version_watermark(canvas, version, right_pad=8, bottom_pad=4)
+    return encode_png(canvas.convert("RGB"))
+
+
+async def _async_empty():
+    return None
 
 
 async def render_steam_list_image(data_dir, user_list, font_path=None, proxy=None,
                                   avatar_frame_paths=None, covers=None,
                                   parent_name=None, parent_sub=None, parent_avatar_url=None,
-                                  steam_style=False):
+                                  steam_style=False, *, parent_avatar_sid=None,
+                                  parent_fallback_url=None, style="classic", version=None):
     """渲染 Steam 玩家状态列表图片。
 
-    steam_style=True：使用新版 steam 好友列表风格（对应配置项 enable_steam_style 开启）；
-    steam_style=False（默认）：使用 V3.3.3 原卡片风格（含封面/群号/SteamID/下次轮询显示）。
+    style="glass"：使用全新毛玻璃极光列表风格；
+    style="classic"：按 steam_style 二选一（True=好友列表风，False=V3.3.3 卡片风）。
     """
+    total = len(user_list or ())
+    users = list(islice(user_list or (), MAX_LIST_ROWS))
+    is_glass = normalize_render_style(style, default="classic") == STYLE_GLASS
+    limit = asyncio.Semaphore(4)
+
+    async def get_avatar(user):
+        async with limit:
+            return await fetch_avatar(user.get("avatar_url"), data_dir, str(user.get("sid", "")), proxy=proxy)
+
+    parent_task = None
+    if is_glass or steam_style:
+        fallback_sid = parent_avatar_sid if is_glass else None
+        fallback_url = parent_fallback_url if is_glass else None
+        if parent_avatar_url or fallback_sid or fallback_url:
+            parent_task = fetch_parent_avatar(parent_avatar_url, data_dir, proxy=proxy,
+                                              fallback_sid=fallback_sid, fallback_url=fallback_url)
+    fetched = await asyncio.gather(*(get_avatar(user) for user in users), parent_task or _async_empty(), return_exceptions=True)
+    for value in fetched:
+        if isinstance(value, RenderBusyError):
+            raise value
+    avatars, parent_avatar = fetched[:-1], fetched[-1]
+    avatars = [None if isinstance(value, BaseException) else value for value in avatars]
+    if isinstance(parent_avatar, BaseException):
+        parent_avatar = None
+    if is_glass:
+        return await run_render(_render_glass_style, users, avatars, parent_avatar, font_path,
+                                avatar_frame_paths, covers, parent_name, parent_sub, parent_avatar_sid, version, total)
     if steam_style:
-        return await _render_steam_style(
-            data_dir, user_list, font_path=font_path, proxy=proxy,
-            avatar_frame_paths=avatar_frame_paths, covers=covers,
-            parent_name=parent_name, parent_sub=parent_sub,
-            parent_avatar_url=parent_avatar_url,
-        )
-    return await _render_card_style(
-        data_dir, user_list, font_path=font_path, proxy=proxy,
-        avatar_frame_paths=avatar_frame_paths, covers=covers,
-    )
+        return await run_render(_render_steam_style, users, avatars, parent_avatar, font_path,
+                                avatar_frame_paths, parent_name, parent_sub, total)
+    return await run_render(_render_card_style, users, avatars, font_path, avatar_frame_paths, covers, total)

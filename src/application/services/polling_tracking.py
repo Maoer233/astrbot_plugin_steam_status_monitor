@@ -1,6 +1,8 @@
 import asyncio
 import time
+from collections.abc import Mapping
 from datetime import datetime
+from uuid import uuid4
 
 from ...shared.logging import logger
 from ...shared.utils.quiet_hours import in_quiet_hours
@@ -9,47 +11,113 @@ from ...shared.utils.quiet_hours import in_quiet_hours
 class PollingTrackingMixin:
     """Global polling scheduling and startup initialization orchestration."""
 
+    def _poll_watchers(self, group_ids):
+        """Snapshot unique watching groups per SID, preserving configured order."""
+        groups_by_sid = {}
+        for group_id in group_ids:
+            if not self.group_monitor_enabled.get(str(group_id), True):
+                continue
+            for sid in dict.fromkeys(map(str, self.group_steam_ids.get(group_id, []))):
+                groups_by_sid.setdefault(sid, []).append(group_id)
+        return groups_by_sid
+
     async def init_poll_time_once(self):
-        '''插件启动后10秒内进行一次全员初始化轮询，设置每个SteamID的next_poll_time，并输出一次初始日志'''
-        await asyncio.sleep(10)
-        all_logs = []
-        # 一次性标记"插件停止期间遗留的陈旧群"：init 过程中 check_status_change 末尾会刷新
-        # states.json 的 mtime，若不预先缓存，同一次 init 内后续 sid 会因 mtime 已刷新而漏判。
-        # init 完成后（含异常）清空，后续正常轮询不再跳过播报。
-        self._startup_stale_groups = {
-            gid: self._is_group_state_stale(gid)
-            for gid in self.group_steam_ids
+        """Hydrate both Presence and per-group session baselines without notifications."""
+        self._startup_unobserved = {
+            (str(group_id), str(sid))
+            for group_id, steam_ids in self.group_steam_ids.items()
+            for sid in steam_ids
         }
         try:
-            # Steam 状态查询按 SID 去重，但状态基线必须按群分别建立。
-            unique_sids = list(dict.fromkeys(
-                sid
-                for gid, steam_ids in self.group_steam_ids.items()
-                if self.group_monitor_enabled.get(gid, True)
-                for sid in steam_ids
-            ))
-            status_map = await self.fetch_player_statuses_batch(unique_sids) if unique_sids else {}
-            for group_id in self.group_steam_ids:
-                if not self.group_monitor_enabled.get(group_id, True):
-                    continue
-                steam_ids = self.group_steam_ids[group_id]
-                group_lines = []
-                for sid in steam_ids:
-                    # 状态基线按群保存；即使同一玩家属于多个群，也必须逐群初始化。
-                    msg = await self.check_status_change(
-                        group_id,
-                        single_sid=sid,
-                        status_override=status_map.get(sid),
-                        skip_push=True,
-                    )
-                    if msg:
-                        group_lines.append(msg)
-                if group_lines:
-                    all_logs.append(f"群{group_id}：\n" + "\n".join(group_lines))
-            if all_logs:
-                logger.info("====== Steam状态监控初始化日志 ======\n" + "\n".join(all_logs) + "\n=====================================================")
-        finally:
-            self._startup_stale_groups.clear()
+            await asyncio.sleep(10)
+            groups_by_sid = self._poll_watchers(self.group_steam_ids)
+            status_map = await self.fetch_player_statuses_batch(list(groups_by_sid)) if groups_by_sid else {}
+            if not isinstance(status_map, Mapping):
+                status_map = {}
+            # Disabled/removed records must not be reintroduced by a late response.
+            current_watchers = self._poll_watchers(self.group_steam_ids)
+            group_sids = self._polled_groups(groups_by_sid, current_watchers)
+            observed_watchers = {sid: current_watchers[sid] for sid in groups_by_sid if sid in current_watchers}
+            now = time.time()
+            self._apply_presence_observations(status_map, observed_watchers, observed_at=now, skip_push=True)
+            logs = await self._apply_group_observations(group_sids, status_map, now, skip_push=True)
+            if logs:
+                logger.info("====== Steam状态监控初始化日志 ======\n" + "\n".join(
+                    f"群{gid}：\n{lines}" for gid, lines in logs
+                ) + "\n=====================================================")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Failed or missing SIDs remain uninitialized. Their first known sample
+            # silently rebuilds the baseline instead of replaying disk snapshots.
+            logger.exception("[SteamStatusMonitor] 初始化查询失败，从后续有效快照安全重建基线")
+
+    @staticmethod
+    def _polled_groups(selected, current_watchers):
+        """Revalidate group membership after the network wait before applying snapshots."""
+        group_sids = {}
+        for sid, groups in selected.items():
+            current_groups = current_watchers.get(sid, ())
+            for group_id in groups:
+                if group_id in current_groups:
+                    group_sids.setdefault(group_id, []).append(sid)
+        return group_sids
+
+    async def _apply_group_observations(self, group_sids, status_map, observed_at, *, round_id=None, skip_push=False):
+        checks = [(gid, sid) for gid, sids in group_sids.items() for sid in sids]
+        results = await asyncio.gather(*(
+            self.check_status_change(
+                gid, single_sid=sid, status_override=status_map.get(sid),
+                observed_at=observed_at, round_id=round_id, skip_push=skip_push,
+            ) for gid, sid in checks
+        ), return_exceptions=True)
+        lines = {}
+        for (gid, _), msg in zip(checks, results):
+            if isinstance(msg, Exception):
+                logger.error("[轮询] check_status_change 异常: %s (gid=%s)", msg, gid)
+            elif msg:
+                lines.setdefault(gid, []).append(msg)
+        return [(gid, "\n".join(messages)) for gid, messages in lines.items()]
+
+    def _select_polling_sids(self, now, watchers):
+        """A pending SID is due at every whole-minute poll, even without normal polls."""
+        pending = self._presence_pending_offline
+        return {
+            sid: due_groups
+            for sid, groups in watchers.items()
+            if (due_groups := [
+                gid for gid in groups
+                if sid in pending or now >= self.next_poll_time.get(gid, {}).get(sid, 0)
+            ])
+        }
+
+    async def _poll_steam_batch(self, selected):
+        if not selected:
+            return []
+        round_id = uuid4().hex
+        status_map, started_at, observed_at = await self._fetch_status_batch(selected)
+        watchers = self._poll_watchers(self.running_groups)
+        group_sids = self._polled_groups(selected, watchers)
+        # A single, synchronous SID update before any per-group await. The candidate
+        # goes to every current watcher, including groups with longer natural polls.
+        observed_watchers = {sid: watchers[sid] for sid in selected if sid in watchers}
+        self._apply_presence_observations(
+            status_map, observed_watchers, observed_at=observed_at,
+            request_started_at=started_at, round_id=round_id,
+        )
+        return await self._apply_group_observations(group_sids, status_map, observed_at, round_id=round_id)
+
+    async def _fetch_status_batch(self, selected):
+        # Timestamp the start of this logical batch (before its first Steam request),
+        # not the tick/selection time nor the time the response was consumed. A batch
+        # spanning the deadline conservatively waits for the next post-deadline query.
+        started_at = time.time()
+        try:
+            status_map = await self._fetch_statuses_while_ticking(list(selected))
+        except Exception:
+            logger.exception("[SteamStatusMonitor] 批量状态查询失败，本轮状态未知")
+            status_map = {}
+        return status_map if isinstance(status_map, Mapping) else {}, started_at, time.time()
 
     def _rank_push_allowed(self, now_dt):
         """每日排行榜自动推送的静默时段闸门（手动 /steam rank_on test 不经过本判定）。"""
@@ -57,30 +125,24 @@ class PollingTrackingMixin:
 
     async def global_poll_and_log_loop(self):
         '''全局定时并发查询所有群Steam状态，按动态间隔判断是否需要查询，40秒统一输出日志'''
+        # Both tasks are explicitly owned by the plugin. Shielding avoids cancelling
+        # hydration indirectly when the normal loop itself is cancelled.
+        hydration_task = getattr(self, "_init_poll_task", None)
+        if hydration_task is not None:
+            await asyncio.shield(hydration_task)
         while True:
             try:
                 # 计算距离下一个整分钟0秒的秒数
                 now = time.time()
                 next_minute = (int(now) // 60 + 1) * 60
                 await asyncio.sleep(max(0, next_minute - now))
-                # 0秒：跨群收集所有到点的SteamID，合并为一次批量查询（N群=1次API调用+自动去重）
-                group_ids = list(self.running_groups)  # 只轮询已启动的群，避免未启动群残留轮询
-                group_sids = {}  # {group_id: [sid, ...]}
-                all_sids_set = set()
                 now2 = time.time()
-                for group_id in group_ids:
-                    if not self.group_monitor_enabled.get(group_id, True):
-                        continue
-                    steam_ids = self.group_steam_ids.get(group_id, [])
-                    next_poll = self.next_poll_time.setdefault(group_id, {})
-                    sids_to_query = list(dict.fromkeys(
-                        sid for sid in steam_ids
-                        if now2 >= next_poll.get(sid, 0)
-                    ))
-                    if not sids_to_query:
-                        continue
-                    group_sids[group_id] = sids_to_query
-                    all_sids_set.update(sids_to_query)
+                # Do this even when no ordinary group poll is due, and before taking
+                # fresh observations so an over-age pending item can never be revived.
+                if self._discard_stale_pending_presence(now2):
+                    self._save_presence_state()
+                watchers = self._poll_watchers(self.running_groups)
+                selected = self._select_polling_sids(now2, watchers)
                 # 每日排行榜自动推送（以凌晨4:00为一天分界，推送时间可在配置中设定）
                 # 注意：此检查必须放在 continue 之前，否则当没有玩家需要轮询时会跳过排行榜推送
                 now_dt = datetime.now()
@@ -107,37 +169,11 @@ class PollingTrackingMixin:
                 # 必须在 Steam 请求之前结算并立刻 flush，否则超时会把结束卡拖到下一局开始才发出。
                 await self.session_service.tick_due(int(now2))
                 await self._flush_pending_end_notifications()
-                if not group_sids:
+                if not selected:
                     await asyncio.sleep(40)  # 本轮无到点，跳过
                     continue
-                # 一次批量查询所有到点SteamID（去重），大幅减少API调用
-                all_sids = list(all_sids_set)
-                global_status_map = await self._fetch_statuses_while_ticking(all_sids)
-                # 各群并行处理状态变更检测
-                async def query_one_group(gid, sids):
-                    if not self.group_monitor_enabled.get(gid, True):
-                        return
-                    round_msg_lines = []
-                    tasks = []
-                    for sid in sids:
-                        override = global_status_map.get(sid)
-                        tasks.append(self.check_status_change(gid, single_sid=sid, status_override=override))
-                    if tasks:
-                        results = await asyncio.gather(*tasks, return_exceptions=True)
-                        for msg in results:
-                            if isinstance(msg, Exception):
-                                logger.error(f"[轮询] check_status_change 异常: {msg} (gid={gid})")
-                                continue
-                            if msg:
-                                round_msg_lines.append(msg)
-                    if round_msg_lines:
-                        self._last_round_logs.append((gid, "\n".join(round_msg_lines)))
-                poll_tasks = [query_one_group(gid, sids) for gid, sids in group_sids.items()]
-                await asyncio.gather(*poll_tasks, return_exceptions=True)
-                # 本轮快照已刷新 last_seen_offline_at，再结算下线待定：
-                # 避免用上一轮旧快照在窗口末尾误报离线，也避免重启后首轮快照前误结算。
-                self._settle_pending_offline_presence(int(time.time()))
-                # 统一 flush 本轮收集的所有通知（开始游戏 + 延迟退出的结束游戏 + 上下线），合并发送
+                self._last_round_logs.extend(await self._poll_steam_batch(selected))
+                # Both Presence and same-round session candidates are available to R3 now.
                 await self._flush_pending_end_notifications()
                 # 40秒统一输出日志
                 await asyncio.sleep(40)
@@ -172,7 +208,10 @@ class PollingTrackingMixin:
                     await self.session_service.tick_due(int(time.time()))
                     await self._flush_pending_end_notifications()
             return fetch_task.result()
-        except asyncio.CancelledError:
-            fetch_task.cancel()
-            raise
+        finally:
+            # A failing tick/flush can abort this wait just like explicit cancellation.
+            # Never leave an old batch alive after the polling loop moves on.
+            if not fetch_task.done():
+                fetch_task.cancel()
+            await asyncio.gather(fetch_task, return_exceptions=True)
 

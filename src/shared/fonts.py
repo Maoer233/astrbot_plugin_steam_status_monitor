@@ -1,9 +1,13 @@
-"""统一字体路径解析：bundled → 数据目录 → 系统字体 → PIL 默认字体。"""
+"""Font candidates and generation-scoped renderer font caches."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from io import BytesIO
 import os
+import re
 import sys
 from pathlib import Path
+from threading import RLock, local
 
 from PIL import ImageFont
 
@@ -11,23 +15,64 @@ from .logging import logger
 from .paths import FONTS_DIR, REQUIRED_FONT_FILES
 
 _logged_missing: set[str] = set()
-_path_cache: dict[str, str | None] = {}
+_path_cache: dict[tuple[str, bool], str | None] = {}
 _data_fonts_dir = ""
 _bundled_dir = str(FONTS_DIR)
+_generation = 0
+_lock = RLock()
+_thread_fonts = local()
+_MAX_FONT_OBJECTS = 48
+_font_bytes: OrderedDict[str, bytes] = OrderedDict()
+_MAX_FONT_FILES_IN_MEMORY = 8
+_EMOJI = re.compile(r"[\u2600-\u27bf\U0001f000-\U0001faff]")
 
 
 def configure_font_resolver(data_dir: str, bundled_dir: str | None = None) -> None:
-    """插件启动后注入数据目录；下载完成时再调 invalidate。"""
+    """Update the active roots and invalidate paths and loaded fonts together."""
     global _data_fonts_dir, _bundled_dir
-    _data_fonts_dir = os.path.join(data_dir, "fonts") if data_dir else ""
-    if bundled_dir:
-        _bundled_dir = bundled_dir
-    invalidate()
+    with _lock:
+        _data_fonts_dir = os.path.join(data_dir, "fonts") if data_dir else ""
+        if bundled_dir:
+            _bundled_dir = bundled_dir
+        invalidate()
 
 
 def invalidate() -> None:
-    _path_cache.clear()
-    _logged_missing.clear()
+    global _generation
+    with _lock:
+        _generation += 1
+        _path_cache.clear()
+        _font_bytes.clear()
+        _logged_missing.clear()
+        if hasattr(_thread_fonts, "cache"):
+            _thread_fonts.cache.clear()
+
+
+def _load_font_file(path, size, generation):
+    if not sys.platform.startswith("win"):
+        return ImageFont.truetype(path, size)
+    with _lock:
+        blob = _font_bytes.get(path) if generation == _generation else None
+        if blob is not None:
+            _font_bytes.move_to_end(path)
+    if blob is None:
+        blob = Path(path).read_bytes()
+        with _lock:
+            if generation == _generation:
+                blob = _font_bytes.setdefault(path, blob)
+                if len(_font_bytes) > _MAX_FONT_FILES_IN_MEMORY:
+                    _font_bytes.popitem(last=False)
+    # BytesIO shares immutable bytes; its full read gives FreeType the same buffer.
+    font = ImageFont.truetype(BytesIO(blob), size)
+    font.path = path
+    return font
+
+
+def _log_missing(name, generation):
+    with _lock:
+        if generation == _generation and name not in _logged_missing:
+            _logged_missing.add(name)
+            logger.error("[Font] 找不到字体文件 %s，已使用回退字体", name)
 
 
 def bundled_fonts_complete(bundled_dir: str | None = None) -> bool:
@@ -52,8 +97,8 @@ def _system_font_candidates(name: str, bold: bool = False) -> list[str]:
             "/Library/Fonts/Arial Unicode.ttf",
         ]
     return [
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc" if want_bold else "",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
@@ -61,90 +106,117 @@ def _system_font_candidates(name: str, bold: bool = False) -> list[str]:
     ]
 
 
-def _existing_file(path: str | None) -> str | None:
-    if path and os.path.isfile(path):
-        return path
-    return None
+def _installed_candidates(name: str, bundled: str, data: str):
+    if not name:
+        return
+    # Explicit paths (including packaged test font paths) remain supported.
+    for path in dict.fromkeys([name, os.path.join(bundled, name), os.path.join(data, name) if data else ""]):
+        if path and os.path.isfile(path):
+            yield path
 
 
 def resolve_font_path(name: str, *, bold: bool = False) -> str | None:
-    """返回可用字体路径；找不到时返回 None，不抛异常。"""
-    if not name:
-        name = "NotoSansHans-Regular.otf"
-    if bold:
-        name = "NotoSansHans-Medium.otf"
-    cache_key = f"{name}|{int(bold)}"
-    if cache_key in _path_cache:
-        return _path_cache[cache_key]
-
-    candidates = [
-        os.path.join(_bundled_dir, name),
-        os.path.join(_data_fonts_dir, name) if _data_fonts_dir else "",
-    ]
-    if sys.platform.startswith("win"):
-        # Windows 大小写不敏感：数据目录里可能是手动拷贝的不同大小写
-        if _data_fonts_dir and os.path.isdir(_data_fonts_dir):
-            try:
-                for entry in os.listdir(_data_fonts_dir):
-                    if entry.lower() == name.lower():
-                        candidates.append(os.path.join(_data_fonts_dir, entry))
-            except OSError:
-                pass
-
-    found = None
-    for path in candidates:
-        found = _existing_file(path)
-        if found:
-            break
-    if not found:
-        if name not in _logged_missing:
-            _logged_missing.add(name)
-            logger.error("[Font] 找不到字体文件 %s，卡片可能出现方块字", name)
-        for path in _system_font_candidates(name, bold=bold):
-            found = _existing_file(path)
-            if found:
-                break
-    _path_cache[cache_key] = found
-    return found
+    """Return a font path for callers that need one, including a system fallback."""
+    name = "NotoSansHans-Medium.otf" if bold else str(name or "NotoSansHans-Regular.otf")
+    key = (name, bold)
+    with _lock:
+        if key not in _path_cache:
+            found = next(_installed_candidates(name, _bundled_dir, _data_fonts_dir), None)
+            if found is None:
+                found = next((p for p in _system_font_candidates(name, bold) if p and os.path.isfile(p)), None)
+            _path_cache[key] = found
+        return _path_cache[key]
 
 
 def load_truetype(name: str, size: int, fallbacks: tuple[str, ...] | list[str] = ()):
-    """按文件名加载字体；全部失败时回退 PIL 默认字体。"""
-    names = [name, *list(fallbacks or ())]
-    for font_name in names:
-        if not font_name:
+    """Try all installed candidates before any system fallback.
+
+    Font objects are reused only on their owning thread and in the current
+    generation. Windows loads them from memory so a cached object cannot keep a
+    managed font file locked during clean or replacement.
+    """
+    names = tuple(str(value) for value in (name, *(fallbacks or ())) if value)
+    size = int(size)
+    key = (names, size)
+    with _lock:
+        generation, bundled, data = _generation, _bundled_dir, _data_fonts_dir
+    if getattr(_thread_fonts, "generation", None) != generation:
+        _thread_fonts.generation = generation
+        _thread_fonts.cache = OrderedDict()
+    cache = _thread_fonts.cache
+    if key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+
+    candidates = (path for font_name in names for path in _installed_candidates(font_name, bundled, data))
+    tried = set()
+    font = None
+    for path in candidates:
+        if path in tried:
             continue
-        path = font_name if os.path.isfile(font_name) else resolve_font_path(font_name)
-        if not path:
-            continue
+        tried.add(path)
         try:
-            return ImageFont.truetype(path, size)
-        except Exception:
+            font = _load_font_file(path, size, generation)
+            break
+        except (OSError, ValueError):
             continue
-    for path in _system_font_candidates(name):
-        if not _existing_file(path):
-            continue
-        try:
-            return ImageFont.truetype(path, size)
-        except Exception:
-            continue
-    fallback_key = f"{name}|default"
-    if fallback_key not in _logged_missing:
-        _logged_missing.add(fallback_key)
-        logger.error("[Font] 字体 %s 加载失败，已回退默认字体，卡片可能出现方块字", name)
-    # 必须传 size：Pillow 13 的 load_default 仅在带 size 时才走 truetype 分支，
-    # 返回 FreeTypeFont（.size 为 int）。不传时会返回点阵 ImageFont，其 .size
-    # 缺失或非整数，向下游渲染传入 float 坐标，Pillow 13 会直接抛 TypeError。
-    return ImageFont.load_default(size)
+    if font is None:
+        _log_missing(name, generation)
+        for path in _system_font_candidates(name):
+            if not path or path in tried or not os.path.isfile(path):
+                continue
+            try:
+                font = _load_font_file(path, size, generation)
+                break
+            except (OSError, ValueError):
+                continue
+    if font is None:
+        font = load_default_font(size)
+    cache[key] = font
+    if len(cache) > _MAX_FONT_OBJECTS:
+        cache.popitem(last=False)
+    return font
+
+
+def load_default_font(size: int):
+    """Load Pillow's default font at the requested size when supported."""
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:  # Pillow 9.x load_default did not accept a size.
+        return ImageFont.load_default()
 
 
 def font_px(font, default: int) -> int:
-    """取字体的像素尺寸；点阵字体等没有整数 size 的对象回退到 default。
-
-    Pillow 13 起，resize / alpha_composite / Image.new 等接口严格要求整数。
-    字体尺寸是渲染坐标的上游来源，这里统一收口为 int，避免 float 向下游传导。
-    """
+    """Keep layout coordinates integer even when a fallback font has no usable size."""
     try:
         return int(font.size)
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return int(default)
+
+
+def replace_missing_glyphs(text: str, font) -> str:
+    """Give missing, commonly used emoji a visible fallback; not a grapheme engine."""
+    if _EMOJI.search(text) is None:
+        return text
+    try:
+        glyphs = getattr(font, "_steam_glyphs", None)
+        if glyphs is None:
+            missing = font.getmask("\u0378")  # unassigned Unicode codepoint
+            glyphs = {"\u0378": (missing.size, bytes(missing))}
+            font._steam_glyphs = glyphs
+
+        def fix(ch: str) -> str:
+            if not (0x1F000 <= ord(ch) <= 0x1FAFF or 0x2600 <= ord(ch) <= 0x27BF):
+                return ch
+            if ch not in glyphs:
+                rendered = font.getmask(ch)
+                result = ch if rendered.getbbox() and (rendered.size, bytes(rendered)) != glyphs["\u0378"] else "?"
+                if len(glyphs) < 129:
+                    glyphs[ch] = result
+                return result
+            return glyphs[ch]
+
+        return "".join(fix(ch) for ch in text)
+    except (AttributeError, UnicodeError, OSError, ValueError):
+        # Legacy bitmap fonts cannot map such characters.
+        return "".join("?" if ord(ch) > 255 else ch for ch in text)

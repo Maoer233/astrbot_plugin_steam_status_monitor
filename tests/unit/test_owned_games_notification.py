@@ -1,5 +1,4 @@
 """owned 通知接入：去重键、文本行、图片渲染分支。"""
-import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -26,9 +25,7 @@ class _Stub(NotificationTrackingMixin):
         self.proxy = None
         self._plugin_version = "4.10.0"
         self.context = _FakeContext()
-
-    def _get_notify_sessions(self, group_id, sid):
-        return [f"session:{group_id}"]
+        self.notify_sessions = {"111": "test:GroupMessage:111"}
 
 
 def _chain_text(chain):
@@ -66,7 +63,7 @@ class OwnedNotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed, [])
         self.assertEqual(len(stub.context.messages), 1)
         session, chain = stub.context.messages[0]
-        self.assertEqual(session, "session:111")
+        self.assertEqual(session, "test:GroupMessage:111")
         text = _chain_text(chain)
         self.assertIn("新入库", text)
         self.assertIn("Dota 2", text)
@@ -120,6 +117,29 @@ class OwnedNotificationTests(unittest.IsolatedAsyncioTestCase):
             "• Counter-Strike 2",
         ])
 
+    async def test_owned_batch_keeps_short_text_when_images_are_enabled(self):
+        stub = _Stub()
+        stub.config["notify_send_image"] = True
+        first = {
+            "type": "owned_batch", "sid": "s1", "name": "阿猫", "added_at": 1,
+            "owned_count": 268, "added_count": 3, "shown_count": 2,
+            "page": 1, "pages": 3, "items": [{"appid": "570", "name": "Dota 2"}],
+        }
+        # A page that intentionally skips rendering must not be treated as if
+        # the global image switch were off (likewise for a render failure).
+        second = dict(first, page=2, render=False)
+
+        with patch.object(stub, "_render_notification_image", new=AsyncMock(return_value=None)) as render:
+            for noti in (first, second):
+                self.assertEqual(await stub._send_merged_notification("111", [noti]), [])
+
+        render.assert_awaited_once()
+        self.assertEqual(len(stub.context.messages), 2)
+        first_text, second_text = [_chain_text(chain) for _, chain in stub.context.messages]
+        summary = "📚【阿猫】新入库 3 款（当前共 268 款）"
+        self.assertEqual(first_text.splitlines(), [summary, "第 1/3 页"])
+        self.assertEqual(second_text.splitlines(), [summary])
+
     async def test_render_flag_false_skips_image(self):
         stub = _Stub()
         path = await stub._render_notification_image({"type": "owned", "render": False})
@@ -131,19 +151,14 @@ class OwnedNotificationTests(unittest.IsolatedAsyncioTestCase):
             "src.application.services.notification_tracking.render_owned_game",
             new=AsyncMock(return_value=b"fake-png"),
         ) as mocked:
-            path = await stub._render_notification_image({
+            data = await stub._render_notification_image({
                 "type": "owned", "render": True, "sid": "s1", "name": "阿猫",
                 "avatar_url": None, "gameid": "570", "game": "Dota 2",
                 "owned_count": 3, "card_data": None, "added_at": 1,
             })
 
         self.assertEqual(mocked.await_count, 1)
-        self.assertIsNotNone(path)
-        try:
-            with open(path, "rb") as stream:
-                self.assertEqual(stream.read(), b"fake-png")
-        finally:
-            os.unlink(path)
+        self.assertEqual(data, b"fake-png")
 
 
 if __name__ == "__main__":

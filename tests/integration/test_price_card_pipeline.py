@@ -23,9 +23,10 @@ class _Event:
         self.texts.append(text)
         return text
 
-    def image_result(self, path):
-        self.images.append(path)
-        return path
+    def chain_result(self, chain):
+        image, = chain
+        self.images.append(image.file)
+        return image.file
 
     def stop_event(self):
         self.stopped = True

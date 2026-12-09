@@ -47,7 +47,7 @@ def test_masked_secret_keeps_current_secret():
     )
 
     assert settings["qq_official_secret"] == "secret-value"
-    assert mask_secret("secret-value") == "******alue"
+    assert mask_secret("secret-value") == "******"
 
 
 @pytest.mark.parametrize(

@@ -1,361 +1,584 @@
 import asyncio
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime
-import tempfile
+from enum import Enum, auto
+import math
 import time
 
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain, Image
 
-from .notification_queue import enqueue_notifications, trim_notifications, TTL_SECONDS
+from .notification_queue import (
+    TTL_SECONDS,
+    _token,
+    current_delivery_session,
+    delivery_records,
+    notification_event_key,
+    notification_routes,
+    queue_order,
+    target_for_session,
+    trim_notifications,
+)
+from ...domain.monitoring.game_filter import should_skip_game
+from ...shared.config_policy import config_bool, presence_channels, resolve_render_style
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import is_sendable_group_session
+from ...shared.utils.notify_session import group_transport_block_reason, notification_adapter
 from ...shared.utils.quiet_hours import in_quiet_hours
 from ...presentation.formatters.status import format_play_duration
 from ...presentation.renderers.game_start import render_game_start
 from ...presentation.renderers.game_end import render_game_end
 from ...presentation.renderers.owned_game import render_owned_game
 from ...presentation.renderers.owned_games_batch import render_owned_games_batch
+from ...presentation.renderers.presence import render_presence
+
+
+SEND_TIMEOUT = 20
+SEND_CONCURRENCY = 8
+RENDER_CONCURRENCY = 4
+BATCH_SIZE = 5
+_PRESENCE = {"online", "offline"}
+_OWNED = {"owned", "owned_batch"}
+_DIRECTIONS = {
+    "start": "enable_game_start_notify",
+    "end": "enable_game_end_notify",
+    "online": "enable_user_online_notify",
+    "offline": "enable_user_offline_notify",
+}
+
+
+class _Outcome(Enum):
+    DELIVERED = auto()
+    SKIPPED = auto()
+    RENDER_FAILED = auto()
+    TRANSPORT_FAILED = auto()
+
+
+@dataclass(frozen=True)
+class _Policy:
+    session: str
+    text: bool
+    image: bool
+    style: str
+    send_image: bool  # 全局图片开关，不受单条通知的渲染条件影响
+
+
+class _RenderTasks:
+    """本轮登记 Task 后才等待。同事件不同渲染输入分槽，所有目标用完即释放。"""
+
+    def __init__(self, plugin, records):
+        self.plugin = plugin
+        self.tasks = defaultdict(dict)
+        self.uses = Counter(key[1:] for key in records)
+        self.running = set()
+
+    def get(self, key, item, style):
+        event = key[1:]
+        fingerprint = self.plugin._render_input_key(item, style)
+        tasks = self.tasks[event]
+        if fingerprint not in tasks:
+            task = asyncio.create_task(self._render(item, style))
+            tasks[fingerprint] = task
+            self.running.add(task)
+            task.add_done_callback(self.running.discard)
+        return tasks[fingerprint]
+
+    async def _render(self, item, style):
+        try:
+            async with self.plugin._notification_render_slots:
+                return await self.plugin._render_notification_image(item, style=style)
+        except Exception as exc:
+            logger.warning("通知图片暂时不可用 (type=%s, error=%s)", item.get("type"), type(exc).__name__)
+            return None
+
+    def release(self, keys):
+        for key in keys:
+            event = key[1:]
+            self.uses[event] -= 1
+            if self.uses[event] <= 0:
+                self.uses.pop(event, None)
+                self.tasks.pop(event, None)
+
+    async def close(self):
+        tasks = tuple(self.running)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.tasks.clear()
+
+
+def _on_cooldown(cooldowns, key):
+    return time.monotonic() < cooldowns.get(key, (0, 0))[1]
+
+
+def _back_off(cooldowns, key):
+    attempts = min(cooldowns.get(key, (0, 0))[0] + 1, 5)
+    delay = min(30 * 2 ** (attempts - 1), 300)
+    cooldowns[key] = attempts, time.monotonic() + delay
+    return delay
+
+
+def _pairing_key(item):
+    if item.get("_round_id") is not None:
+        return str(item.get("sid")), _token(item["_round_id"])
+    return None
+
+
+def _delivery_batches(keys, records):
+    """保持目标内顺序，避免同轮上线和同 SID 开局被五条边界拆开。"""
+    starts = {}
+    online = defaultdict(list)
+    for index, key in enumerate(keys):
+        item = records[key][1]
+        pair = _pairing_key(item)
+        if pair is None:
+            continue
+        if item.get("type") == "start":
+            starts.setdefault(pair, []).append(index)
+        elif item.get("type") == "online":
+            online[pair].append(index)
+    # 先让一个顺序切片包含该切片已遇到的全部配对；切片过长时由组装端再拆传输链。
+    ends = {}
+    for pair, indices in online.items():
+        related = starts.get(pair)
+        if related:
+            first, last = min(related[0], indices[0]), max(related[-1], indices[-1])
+            ends[first] = max(last, ends.get(first, -1))
+    offset = 0
+    while offset < len(keys):
+        end = min(len(keys), offset + BATCH_SIZE)
+        index = offset
+        while index < end:
+            end = max(end, ends.get(index, -1) + 1)
+            index += 1
+        yield keys[offset:end]
+        offset = end
 
 
 class NotificationTrackingMixin:
-    """游戏状态通知的路由、渲染、缓冲和延迟结算编排。"""
+    """按稳定目标编排渲染、发送和独立结算。"""
 
     def _compact_cover_concurrency(self) -> int:
-        """简洁模式的封面并发数：复用 owned_games 服务的配置读取，缺服务时用默认值。"""
         service = getattr(self, "owned_games", None)
         getter = getattr(service, "_compact_cover_concurrency", None)
-        if callable(getter):
-            try:
-                return getter()
-            except Exception:
-                pass
-        return 4
+        return getter() if callable(getter) else 4
 
     def _get_notify_sessions(self, group_id, sid):
-        sessions = []
-        normalized_group_id = str(group_id)
-        normalized_sid = str(sid)
-        notify_sessions = {
-            str(key): value
-            for key, value in (getattr(self, "notify_sessions", {}) or {}).items()
-        }
-        enabled = getattr(self, "group_monitor_enabled", {}) or {}
+        sessions = {}
+        for target, _, session in notification_routes(self, group_id, sid):
+            adapter = notification_adapter(getattr(self, "context", None), session)
+            if not group_transport_block_reason(adapter, target[1]):
+                sessions.setdefault(target, session)
+        return list(sessions.values())
 
-        def _group_enabled(gid):
-            return enabled.get(str(gid), True)
+    def _render_input_key(self, item, style):
+        # 只取影响像素的输入，避免群快照附带字段阻止单飞，也不把路由元数据当成素材。
+        kind = item.get("type")
+        fields = {
+            "start": ("gameid", "game"),
+            "end": ("gameid", "game", "quit_time", "duration_min", "tip_text"),
+            "online": ("event_time", "online_minutes"),
+            "offline": ("event_time", "online_minutes"),
+            "owned": ("gameid", "game", "owned_count", "card_data", "added_at"),
+            "owned_batch": ("items", "page", "pages", "owned_count", "added_count", "added_at", "page_size"),
+        }[kind]
+        status = item.get("status") or {}
+        avatar = (status.get("avatarfull") or status.get("avatar")) if kind == "start" else item.get("avatar_url")
+        name = item.get("name") or str(item.get("sid") or "")
+        return style, str(item.get("sid")), name, avatar, _token([item.get(field) for field in fields])
 
-        primary_session = notify_sessions.get(normalized_group_id)
-        if primary_session and _group_enabled(normalized_group_id):
-            sessions.append(primary_session)
-        monitored_groups = {
-            str(gid)
-            for gid, steam_ids in getattr(self, "group_steam_ids", {}).items()
-            if normalized_sid in {str(value) for value in steam_ids}
-        }
-        push_targets = (getattr(self, "push_groups", {}) or {}).get(normalized_sid)
-        if push_targets is None:
-            push_targets = next(
-                (
-                    targets
-                    for raw_sid, targets in (getattr(self, "push_groups", {}) or {}).items()
-                    if str(raw_sid) == normalized_sid
-                ),
-                [],
-            )
-        for push_gid in push_targets:
-            normalized_push_gid = str(push_gid)
-            push_session = notify_sessions.get(normalized_push_gid)
-            if push_session and push_session not in sessions and _group_enabled(normalized_push_gid):
-                sessions.append(push_session)
-        return [
-            session
-            for session in sessions
-            if is_sendable_group_session(session)
-        ]
-
-    async def _render_notification_image(self, noti):
-        try:
-            if noti["type"] in ("online", "offline"):
-                # 上线/下线为纯文本推送，不渲染图片
+    async def _render_notification_image(self, noti, *, style=None):
+        cfg = getattr(self, "config", None) or {}
+        if style is None:
+            style = resolve_render_style(cfg)
+            if noti["type"] in _PRESENCE and not presence_channels(cfg)[1]:
                 return None
-            if noti["type"] == "owned_batch":
-                # 简洁模式：本轮新增合并成清单图；不取卡片详情，封面命中缓存即零网络
-                img_bytes = await render_owned_games_batch(
-                    self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
-                    items=noti.get("items") or [],
-                    page=noti.get("page") or 1,
-                    pages=noti.get("pages") or 1,
-                    owned_count=noti.get("owned_count") or 0,
-                    added_count=noti.get("added_count") or 0,
-                    added_at=noti.get("added_at"),
-                    page_size=noti.get("page_size") or 0,
-                    api_key=self.API_KEY, sgdb_api_key=self.SGDB_API_KEY,
-                    sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
-                    steam_api_base=self.STEAM_API_BASE, proxy=self.proxy,
-                    version=self._plugin_version,
-                    cover_concurrency=self._compact_cover_concurrency(),
-                )
-            elif noti["type"] == "owned":
-                if not noti.get("render", True):
-                    return None  # 超出单轮卡片上限的新增：仅文本，不渲染图片
-                img_bytes = await render_owned_game(
-                    self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
-                    noti.get("gameid"), noti.get("game") or "未知游戏",
-                    owned_count=noti.get("owned_count") or 0,
-                    card_data=noti.get("card_data"),
-                    added_at=noti.get("added_at"),
-                    api_key=self.API_KEY, sgdb_api_key=self.SGDB_API_KEY,
-                    sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
-                    steam_api_base=self.STEAM_API_BASE, proxy=self.proxy,
-                    version=self._plugin_version,
-                )
-            elif noti["type"] == "start":
-                status = noti.get("status", {})
-                avatar_url = status.get("avatarfull") or status.get("avatar")
-                superpower = self.superpower.get(noti["sid"])
-                font_path = resolve_font_path("NotoSansHans-Regular.otf")
-                zh_game_name, en_game_name = await self.get_game_names(noti["gameid"], noti["game"])
-                img_bytes = await render_game_start(
-                    self.data_dir, noti["sid"], noti["name"], avatar_url,
-                    noti["gameid"], zh_game_name, api_key=self.API_KEY,
-                    superpower=superpower, sgdb_api_key=self.SGDB_API_KEY,
-                    font_path=font_path, sgdb_game_name=en_game_name,
-                    online_count=await self.get_game_online_count(noti["gameid"]),
-                    appid=noti.get("gameid"), proxy=self.proxy,
-                    version=self._plugin_version, sgdb_api_base=self.SGDB_API_BASE,
-                )
-            else:
-                end_time_str = datetime.fromtimestamp(noti["quit_time"]).strftime("%Y-%m-%d %H:%M")
-                duration_h = noti["duration_min"] / 60 if noti["duration_min"] > 0 else 0
-                zh_game_name, en_game_name = await self.get_game_names(noti["gameid"], noti["game"])
-                img_bytes = await render_game_end(
-                    self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
-                    noti["gameid"], zh_game_name, end_time_str,
-                    noti.get("tip_text") or "你已经和椅子合为一体，成为传说中的'椅子精'了喵！",
-                    duration_h, sgdb_api_key=self.SGDB_API_KEY,
-                    font_path=resolve_font_path("NotoSansHans-Regular.otf"),
-                    sgdb_game_name=en_game_name, appid=noti.get("gameid"),
-                    proxy=self.proxy, api_key=self.API_KEY,
-                    sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
-                )
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-                tmp.write(img_bytes)
-                return tmp.name
-        except Exception as e:
-            logger.error(f"渲染通知图片失败 ({noti.get('type')}, {noti.get('name')}): {e}")
-            return None
+        if noti["type"] in _PRESENCE:
+            return await render_presence(
+                self.data_dir, noti["sid"], noti.get("name") or str(noti.get("sid") or ""),
+                noti.get("avatar_url"), noti["type"], online_minutes=noti.get("online_minutes"),
+                event_time=noti.get("event_time"), proxy=getattr(self, "proxy", None),
+                version=getattr(self, "_plugin_version", None),
+                font_path=resolve_font_path("NotoSansHans-Regular.otf"),
+            )
+        if noti["type"] == "owned_batch":
+            if self._is_intentionally_unrendered(noti):
+                return None
+            return await render_owned_games_batch(
+                self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
+                items=noti.get("items") or [], page=noti.get("page") or 1, pages=noti.get("pages") or 1,
+                owned_count=noti.get("owned_count") or 0, added_count=noti.get("added_count") or 0,
+                added_at=noti.get("added_at"), page_size=noti.get("page_size") or 0,
+                api_key=self.API_KEY, sgdb_api_key=self.SGDB_API_KEY,
+                sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
+                steam_api_base=self.STEAM_API_BASE, proxy=self.proxy, version=self._plugin_version,
+                cover_concurrency=self._compact_cover_concurrency(), style=style,
+            )
+        if noti["type"] == "owned":
+            if self._is_intentionally_unrendered(noti):
+                return None
+            return await render_owned_game(
+                self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
+                noti.get("gameid"), noti.get("game") or "未知游戏", owned_count=noti.get("owned_count") or 0,
+                card_data=noti.get("card_data"), added_at=noti.get("added_at"),
+                api_key=self.API_KEY, sgdb_api_key=self.SGDB_API_KEY,
+                sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
+                steam_api_base=self.STEAM_API_BASE, proxy=self.proxy, version=self._plugin_version, style=style,
+            )
+        zh_game_name, en_game_name = await self.get_game_names(noti["gameid"], noti["game"])
+        if noti["type"] == "start":
+            status = noti.get("status") or {}
+            return await render_game_start(
+                self.data_dir, noti["sid"], noti["name"], status.get("avatarfull") or status.get("avatar"),
+                noti["gameid"], zh_game_name, api_key=self.API_KEY, superpower=self.superpower.get(noti["sid"]),
+                font_path=resolve_font_path("NotoSansHans-Regular.otf"), sgdb_game_name=en_game_name,
+                online_count=await self.get_game_online_count(noti["gameid"]), appid=noti["gameid"],
+                proxy=self.proxy, version=self._plugin_version, sgdb_api_base=self.SGDB_API_BASE, style=style,
+            )
+        return await render_game_end(
+            self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
+            noti["gameid"], zh_game_name, datetime.fromtimestamp(noti["quit_time"]).strftime("%Y-%m-%d %H:%M"),
+            noti.get("tip_text") or "你已经和椅子合为一体，成为传说中的'椅子精'了喵！",
+            max(0, noti["duration_min"] / 60), sgdb_api_key=self.SGDB_API_KEY,
+            font_path=resolve_font_path("NotoSansHans-Regular.otf"), sgdb_game_name=en_game_name,
+            appid=noti["gameid"], proxy=self.proxy, api_key=self.API_KEY,
+            sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
+            version=self._plugin_version, style=style,
+        )
 
     @staticmethod
     def _is_intentionally_unrendered(notification):
-        """该通知是否「本就不该出图」（区别于「渲染失败」）。
-
-        目前只有游戏库新入库族带 render 开关：详细模式超出单轮卡片上限的条目
-        会被显式标记 render=False，此时没有图片是设计行为，不是故障。
-        """
-        if notification.get("type") not in ("owned", "owned_batch"):
-            return False
-        return not notification.get("render", True)
+        return notification.get("type") in _OWNED and not notification.get("render", True)
 
     def _notification_event_key(self, notification, session):
-        event_time = notification.get("start_time")
-        identifier = notification.get("gameid")
-        if notification.get("type") == "end":
-            event_time = notification.get("quit_time")
-        elif notification.get("type") == "owned":
-            event_time = notification.get("added_at")
-        elif notification.get("type") == "owned_batch":
-            # 合并清单没有单一 gameid：用页码占位，避免同批多页塌缩成同一个去重键。
-            # 元组形状保持 5 位不变，既有去重语义与测试断言不受影响。
-            event_time = notification.get("added_at")
-            identifier = "p{0}/{1}".format(
-                int(notification.get("page") or 1),
-                int(notification.get("pages") or 1),
-            )
-        elif event_time is None:
-            # 上线/下线通知用检测时刻作键，600 秒窗口内不同次的转换不被误去重
-            event_time = notification.get("event_time")
-        return (
-            str(session),
-            str(notification.get("sid")),
-            str(identifier),
-            str(notification.get("type")),
-            int(event_time) if event_time is not None else None,
-        )
+        target = target_for_session(self, session) if isinstance(session, str) else None
+        return notification_event_key(notification, target or session)
+
+    def _dedup_state(self):
+        if not hasattr(self, "_sent_notification_events"):
+            self._sent_notification_events = {}
+            self._inflight_notification_events = set()
+        now = time.monotonic()
+        for old_key, sent_at in list(self._sent_notification_events.items()):
+            if now - sent_at >= TTL_SECONDS:
+                self._sent_notification_events.pop(old_key, None)
+        return self._sent_notification_events, self._inflight_notification_events
 
     def _should_send_notification(self, notification, session):
-        now = time.time()
-        sent_events = getattr(self, "_sent_notification_events", None)
-        if sent_events is None:
-            sent_events = self._sent_notification_events = {}
-        inflight_events = getattr(self, "_inflight_notification_events", None)
-        if inflight_events is None:
-            inflight_events = self._inflight_notification_events = set()
-        for old_key, sent_at in list(sent_events.items()):
-            if now - sent_at >= 600:
-                del sent_events[old_key]
+        sent, inflight = self._dedup_state()
         key = self._notification_event_key(notification, session)
-        if key in sent_events or key in inflight_events:
+        if key in sent or key in inflight:
             return False
-        inflight_events.add(key)
+        inflight.add(key)
         return True
 
     def _finish_notification(self, notification, session, *, success):
         key = self._notification_event_key(notification, session)
-        inflight_events = getattr(self, "_inflight_notification_events", set())
-        inflight_events.discard(key)
+        self._inflight_notification_events.discard(key)
         if success:
-            self._sent_notification_events[key] = time.time()
+            self._sent_notification_events[key] = time.monotonic()
 
-    async def _send_merged_notification(self, group_id, notifications):
-        if not notifications:
-            return []
-        if in_quiet_hours(getattr(self, "config", {}) or {}):
-            # 静默时段：只跳过播报，不打断轮询/记账；返回空失败列表等于「已消费」，
-            # pending 队列（含 owned_games 持久化队列）不会在静默结束后补发。
-            logger.info(
-                "静默时段跳过播报 (group_id=%s, 共 %s 条)", group_id, len(notifications)
-            )
-            return []
-        session_notifications = {}
-        for notification in notifications:
-            targets = self._get_notify_sessions(group_id, notification["sid"])
-            if "_target_session" in notification:
-                targets = [session for session in targets if session == notification["_target_session"]]
-            for session in targets:
-                if not self._should_send_notification(notification, session):
-                    continue
-                session_notifications.setdefault(session, []).append(notification)
+    def _policy(self, item, *, managed):
+        config = getattr(self, "config", None) or {}
+        kind = item.get("type")
+        if managed and time.time() - item["_enqueued_at"] >= TTL_SECONDS:
+            return None, "ttl_expired"
+        if in_quiet_hours(config):
+            return None, "quiet_hours"
+        if kind in _DIRECTIONS and not config_bool(config, _DIRECTIONS[kind]):
+            return None, "direction_disabled"
+        if kind in ("start", "end") and should_skip_game(config, item.get("gameid")):
+            return None, "game_filtered"
+        session = current_delivery_session(self, item)
+        if not session:
+            return None, "route_removed"
+        adapter = notification_adapter(getattr(self, "context", None), session)
+        blocked = group_transport_block_reason(adapter, item["_target_key"][1])
+        if blocked:
+            return None, blocked
+        send_image = config_bool(config, "notify_send_image")
+        if kind in _PRESENCE:
+            text, image = presence_channels(config)
+        else:
+            text = config_bool(config, "notify_send_text")
+            image = send_image and not self._is_intentionally_unrendered(item)
+        if not text and not image:
+            return None, "no_channel"
+        return _Policy(session, text, image, resolve_render_style(config), send_image), None
 
-        if not session_notifications:
-            return []
-        images = {}
-        cooldowns = getattr(self, "_notification_cooldowns", None)
-        if cooldowns is None:
-            cooldowns = self._notification_cooldowns = {}
-        now = time.monotonic()
-        for target, (_, deadline) in list(cooldowns.items()):
-            if now - deadline > 1800:
-                del cooldowns[target]
-
-        async def send_one(session, matched_notifications):
-            msg_chain = []
-            included = []
-            retry = []
-            send_image = self.config.get("notify_send_image", True)
-            for notification in matched_notifications:
-                if send_image:
-                    key = id(notification)
-                    if key not in images:
-                        images[key] = await self._render_notification_image(notification)
-                before = len(msg_chain)
-                if notification["type"] == "start":
-                    line = f"🟢【{notification['name']}】开始游玩 {notification['game']}\n"
-                elif notification["type"] == "owned":
-                    line = (
-                        f"📚【{notification['name']}】新入库 {notification['game']}"
-                        f"（当前共 {notification.get('owned_count') or 0} 款）\n"
-                    )
-                elif notification["type"] == "owned_batch":
-                    items = notification.get("items") or []
-                    count = notification.get("added_count") or len(items)
-                    page = notification.get("page") or 1
-                    pages = notification.get("pages") or 1
-                    line = (
-                        f"📚【{notification['name']}】新入库 {count} 款"
-                        f"（当前共 {notification.get('owned_count') or 0} 款）\n"
-                    )
-                    if page == 1 or not send_image:
-                        line += f"第 {page}/{pages} 页\n"
-                    if not send_image:
-                        for item in items:
-                            name = item.get("name") or f"AppID {item['appid']}"
-                            line += f"• {name}\n"
-                        shown = notification.get("shown_count") or 0
-                        if page == 1 and 0 < shown < count:
-                            line += f"另有 {count - shown} 款未列出（达到播报页数上限）\n"
-                elif notification["type"] == "online":
-                    line = f"🔵【{notification['name']}】已上线\n"
-                elif notification["type"] == "offline":
-                    minutes = notification.get("online_minutes")
-                    suffix = f"（本次在线 {format_play_duration(minutes)}）" if minutes is not None else ""
-                    line = f"🌑【{notification['name']}】已离线{suffix}\n"
-                else:
-                    line = f"👋 {notification['name']} 不玩 {notification['game']}，游玩时间 {notification['duration_str']}\n"
-                if self.config.get("notify_send_text", True):
-                    msg_chain.append(Plain(line))
-                img_path = images.get(id(notification))
-                if img_path:
-                    msg_chain.append(Image.fromFileSystem(img_path))
-                if len(msg_chain) > before:
-                    included.append(notification)
-                elif (
-                    send_image
-                    and notification["type"] not in ("online", "offline")
-                    and not self._is_intentionally_unrendered(notification)
-                ):
-                    retry.append(notification)
-                else:
-                    self._finish_notification(notification, session, success=True)
-            if not msg_chain:
-                return retry
+    @staticmethod
+    def _invalid_image(item):
+        kind = item.get("type")
+        if not item.get("sid") or kind not in (*_PRESENCE, *_OWNED, "start", "end"):
+            return "missing_sid_or_unsupported_type"
+        if kind in ("start", "end", "owned") and not item.get("gameid"):
+            return "missing_appid"
+        if kind == "start" and not isinstance(item.get("status") or {}, dict):
+            return "invalid_status"
+        if kind == "end":
             try:
-                await self.context.send_message(session, MessageChain(msg_chain))
-            except Exception:
-                for notification in matched_notifications:
-                    self._finish_notification(notification, session, success=False)
-                logger.exception("推送合并通知失败 (group_id=%s, session=%s)", group_id, session)
-                return matched_notifications
-            for notification in included:
-                self._finish_notification(notification, session, success=True)
-            return retry
+                datetime.fromtimestamp(item.get("quit_time"))
+                if not math.isfinite(item.get("duration_min")):
+                    return "invalid_duration"
+            except (TypeError, ValueError, OverflowError, OSError):
+                return "invalid_end_time_or_duration"
+        return None
 
-        async def send_batches(session, matched):
-            failed = []
-            managed = any(n["type"] not in ("owned", "owned_batch") for n in matched)
+    @staticmethod
+    def _notification_text(item, *, send_image):
+        name = item.get("name") or str(item.get("sid") or "")
+        game = item.get("game") or "未知游戏"
+        kind = item.get("type")
+        if kind == "start":
+            return f"🟢【{name}】开始游玩 {game}\n"
+        if kind == "end":
+            return f"👋 {name} 不玩 {game}，游玩时间 {item.get('duration_str') or '未知'}\n"
+        if kind == "online":
+            return f"🔵【{name}】已上线\n"
+        if kind == "offline":
+            minutes = item.get("online_minutes")
+            suffix = f"（本次在线 {format_play_duration(minutes)}）" if isinstance(minutes, (float, int)) and math.isfinite(minutes) else ""
+            return f"🌑【{name}】已离线{suffix}\n"
+        if kind == "owned":
+            return f"📚【{name}】新入库 {game}（当前共 {item.get('owned_count') or 0} 款）\n"
+        if kind == "owned_batch":
+            items = item.get("items") or []
+            count = item.get("added_count") or len(items)
+            page = item.get("page") or 1
+            pages = item.get("pages") or 1
+            line = f"📚【{name}】新入库 {count} 款（当前共 {item.get('owned_count') or 0} 款）\n"
+            if page == 1 or not send_image:
+                line += f"第 {page}/{pages} 页\n"
+            if not send_image:
+                for entry in items:
+                    game_name = entry.get("name") or f"AppID {entry['appid']}"
+                    line += f"• {game_name}\n"
+                shown = item.get("shown_count") or 0
+                if page == 1 and 0 < shown < count:
+                    line += f"另有 {count - shown} 款未列出（达到播报页数上限）\n"
+            return line
+        return None
+
+    def _batch_plan(self, keys, records, images, image_cooldowns, *, managed, transport_ready):
+        """无 await 的最终判定；需要的新图用 Task 先登记，等待后再从当前策略重建。"""
+        plan = {}
+        viable_starts = {}
+        waiting = set()
+        # 优先看开局，只有该目标、该轮、该 SID 的实际内容可用才合并上线。
+        ordered = sorted(keys, key=lambda key: records[key][1].get("type") != "start")
+        sent = getattr(self, "_sent_notification_events", {})
+        for key in ordered:
+            item = records[key][1]
+            if key in sent:
+                plan[key] = (_Outcome.DELIVERED, "duplicate")
+                continue
+            policy, reason = self._policy(item, managed=managed)
+            if not policy:
+                plan[key] = (_Outcome.SKIPPED, reason)
+                continue
+            if not transport_ready:
+                continue
+            kind = item.get("type")
+            pair = _pairing_key(item)
+            if kind == "online" and pair in viable_starts:
+                plan[key] = (None, "merged_online")
+                continue
+            components = []
+            if policy.text and (line := self._notification_text(item, send_image=policy.send_image)):
+                components.append(Plain(line))
+            image_reason = None
+            if policy.image:
+                image_reason = self._invalid_image(item)
+                if not image_reason and managed and _on_cooldown(image_cooldowns, (key, policy.style)):
+                    image_reason = "image_backoff"
+                if not image_reason:
+                    task = images.get(key, item, policy.style)
+                    if not task.done():
+                        waiting.add(task)
+                        # 先等待可能补齐开局的图片，避免提前渲染本可合并的上线。
+                        if kind == "start" and pair is not None:
+                            viable_starts[pair] = key
+                        continue
+                    data = task.result()
+                    if isinstance(data, bytes) and data:
+                        components.append(Image.fromBytes(data))
+                    else:
+                        image_reason = "image_unavailable"
+            if components:
+                plan[key] = (components, policy.session)
+                if kind == "start" and pair is not None:
+                    viable_starts[pair] = key
+            elif image_reason:
+                plan[key] = (_Outcome.RENDER_FAILED, image_reason)
+            else:
+                plan[key] = (_Outcome.SKIPPED, "no_content")
+        return plan, viable_starts, waiting
+
+    async def _deliver_target(self, keys, remaining, images, cooldowns, image_cooldowns, *, managed):
+        target = keys[0][0]
+        for batch_keys in _delivery_batches(keys, remaining):
             try:
-                if managed and time.monotonic() < cooldowns.get(session, (0, 0))[1]:
-                    return [dict(n, _target_session=session) for n in matched]
-                for offset in range(0, len(matched), 5):
-                    batch = [n for n in matched[offset:offset + 5]
-                             if time.time() - n.get("_enqueued_at", time.time()) < TTL_SECONDS]
-                    result = await send_one(session, batch)
-                    if result:
-                        attempts = min(cooldowns.get(session, (0, 0))[0] + 1, 5)
-                        delay = min(30 * 2 ** (attempts - 1), 300)
-                        if managed:
-                            cooldowns[session] = (attempts, time.monotonic() + delay)
-                            logger.error("通知目标退避 (session=%s, delay=%s, pending=%s)",
-                                         session, delay, len(matched) - offset)
-                        failed.extend(result)
-                        failed.extend(matched[offset + 5:])
-                        break
-                    if batch and managed:
-                        cooldowns.pop(session, None)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("推送通知异常 (group_id=%s, session=%s)", group_id, session)
-                if managed:
-                    attempts = min(cooldowns.get(session, (0, 0))[0] + 1, 5)
-                    cooldowns[session] = (attempts, time.monotonic() + min(30 * 2 ** (attempts - 1), 300))
-                sent = getattr(self, "_sent_notification_events", {})
-                failed = [n for n in matched if self._notification_event_key(n, session) not in sent]
+                transport_ready = not managed or not _on_cooldown(cooldowns, target)
+                result = await self._deliver_batch(
+                    batch_keys, remaining, images, image_cooldowns,
+                    managed=managed, transport_ready=transport_ready,
+                )
+                if result is _Outcome.TRANSPORT_FAILED:
+                    if managed:
+                        delay = _back_off(cooldowns, target)
+                        logger.warning("通知目标传输退避 (target=%s, delay=%s)", target, delay)
+                    return
+                if managed and result is _Outcome.DELIVERED:
+                    cooldowns.pop(target, None)
             finally:
-                for notification in matched:
-                    self._finish_notification(notification, session, success=False)
-            return [dict(n, _target_session=session) for n in failed]
+                images.release(batch_keys)
 
-        tasks = [asyncio.create_task(send_batches(session, matched))
-                 for session, matched in session_notifications.items()]
+    async def _deliver_batch(self, batch, remaining, images, image_cooldowns, *, managed, transport_ready):
+        result = None
+        while batch:
+            plan, _, waiting = self._batch_plan(
+                batch, remaining, images, image_cooldowns, managed=managed, transport_ready=transport_ready,
+            )
+            if waiting:
+                # 一个目标的取消不取消其它目标正在共享的渲染 Task。
+                await asyncio.wait(waiting)
+                continue
+            if not transport_ready:
+                self._settle_plan(plan, remaining, image_cooldowns, managed=managed)
+                break
+            async with self._notification_send_slots:
+                # 等待槽位期间设置/UMO/素材可以改变，不发送等待前组装的旧链。
+                plan, starts, waiting = self._batch_plan(
+                    batch, remaining, images, image_cooldowns, managed=managed, transport_ready=True,
+                )
+                if waiting:
+                    continue
+                self._settle_plan(plan, remaining, image_cooldowns, managed=managed)
+                ready = [key for key in batch if isinstance(plan.get(key, (None,))[0], list)]
+                if not ready:
+                    break
+                selected = ready[:BATCH_SIZE]
+                merged = {key: starts[_pairing_key(remaining[key][1])] for key in batch
+                          if plan.get(key) == (None, "merged_online")}
+                status = await self._send_batch(selected, merged, remaining, plan)
+                if status is _Outcome.TRANSPORT_FAILED:
+                    return status
+                if status is _Outcome.DELIVERED:
+                    result = status
+                    for key in (*selected, *merged):
+                        if key not in remaining:
+                            for style in ("glass", "classic"):
+                                image_cooldowns.pop((key, style), None)
+                if len(ready) <= BATCH_SIZE:
+                    break
+            # 中间成功只确认本次发送；下一个小批重新判定策略。
+            batch = [key for key in batch if key in remaining and key not in selected]
+        return result
+
+    def _settle_plan(self, plan, remaining, image_cooldowns, *, managed):
+        for key, (state, reason) in plan.items():
+            if state is _Outcome.RENDER_FAILED:
+                if reason in ("image_backoff", "image_unavailable"):
+                    if managed and reason == "image_unavailable":
+                        style = resolve_render_style(getattr(self, "config", None))
+                        delay = _back_off(image_cooldowns, (key, style))
+                        logger.info("通知图片独立重试 (type=%s, delay=%s)", remaining[key][1].get("type"), delay)
+                    continue
+                logger.warning("丢弃不可渲染的通知 (type=%s, reason=%s)", remaining[key][1].get("type"), reason)
+            elif state is _Outcome.SKIPPED:
+                if reason == "qq_official_sdk_truncates_group_openid":
+                    logger.warning("跳过 QQ 官方群通知：当前 AstrBot SDK 会截断含下划线的 OpenID")
+                else:
+                    logger.debug("通知按策略跳过 (type=%s, reason=%s)", remaining[key][1].get("type"), reason)
+            elif state is not _Outcome.DELIVERED:
+                continue
+            remaining.pop(key, None)
+
+    async def _send_batch(self, selected, merged, remaining, plan):
+        claimed = []
+        included = set()
         try:
-            results = await asyncio.gather(*tasks)
+            for key in selected:
+                item = remaining[key][1]
+                if self._should_send_notification(item, key[0]):
+                    claimed.append((key, item))
+                    included.add(key)
+            if not included:
+                return None
+            for key, start in merged.items():
+                if start in included:
+                    item = remaining[key][1]
+                    if self._should_send_notification(item, key[0]):
+                        claimed.append((key, item))
+            included = [key for key in selected if key in included]
+            # 同一目标的别名可能有不同 UMO；此刻仍有效的任一个均指向同一群。
+            session = plan[included[0]][1]
+            chain = MessageChain([component for key in included for component in plan[key][0]])
+            try:
+                # 不启动额外发送子任务：最后一次检查后在同一协程进入 SDK。
+                async with asyncio.timeout(SEND_TIMEOUT):
+                    response = await self.context.send_message(session, chain)
+                # AstrBot 4.29.4 返回是否匹配实例的 bool；旧版/适配封装可正常返回 None。
+                if response is False:
+                    logger.warning("通知 SDK 未接受发送 (target=%s)", included[0][0])
+                    return _Outcome.TRANSPORT_FAILED
+            except TimeoutError:
+                logger.warning("通知发送超时，平台可能已收到 (target=%s)", included[0][0])
+                return _Outcome.TRANSPORT_FAILED
+            except Exception as exc:
+                logger.warning("通知传输异常 (target=%s, error=%s)", included[0][0], type(exc).__name__)
+                return _Outcome.TRANSPORT_FAILED
+            for key, item in claimed:
+                self._finish_notification(item, key[0], success=True)
+                remaining.pop(key, None)
+            return _Outcome.DELIVERED
+        finally:
+            for key, item in claimed:
+                self._finish_notification(item, key[0], success=False)
+
+    async def _deliver_records(self, remaining, *, managed):
+        if not remaining:
+            return
+        if not hasattr(self, "_notification_send_slots"):
+            self._notification_send_slots = asyncio.Semaphore(SEND_CONCURRENCY)
+            self._notification_render_slots = asyncio.Semaphore(RENDER_CONCURRENCY)
+        cooldowns = getattr(self, "_notification_cooldowns", {})
+        image_cooldowns = getattr(self, "_notification_image_cooldowns", {})
+        if managed:
+            self._notification_cooldowns = cooldowns
+            self._notification_image_cooldowns = image_cooldowns
+            for entries in (cooldowns, image_cooldowns):
+                for key, (_, expires) in list(entries.items()):
+                    if time.monotonic() - expires >= TTL_SECONDS:
+                        entries.pop(key, None)
+        targets = defaultdict(list)
+        for key in sorted(remaining, key=lambda key: queue_order(remaining[key][1])):
+            targets[key[0]].append(key)
+        images = _RenderTasks(self, remaining)
+        tasks = []
+        try:
+            for keys in targets.values():
+                tasks.append(asyncio.create_task(self._deliver_target(
+                    keys, remaining, images, cooldowns, image_cooldowns, managed=managed,
+                )))
+            await asyncio.gather(*tasks)
         finally:
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        return [notification for result in results for notification in result]
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await images.close()
+
+    async def _send_merged_notification(self, group_id, notifications):
+        """单群直调：游戏库自己持久化失败目标，不套普通队列的 TTL/退避。"""
+        if not notifications or in_quiet_hours(getattr(self, "config", None) or {}):
+            return []
+        remaining = delivery_records(self, {str(group_id): notifications})
+        await self._deliver_records(remaining, managed=False)
+        return [item for _, item in remaining.values()]
 
     async def _flush_pending_end_notifications(self):
         lock = getattr(self, "_notification_flush_lock", None)
@@ -363,32 +586,18 @@ class NotificationTrackingMixin:
             lock = self._notification_flush_lock = asyncio.Lock()
         async with lock:
             trim_notifications(self)
-            if not self._pending_end_notifications:
-                return
             pending = self._pending_end_notifications
+            if not pending:
+                return
+            remaining = {notification_event_key(item, item["_target_key"]): (gid, item)
+                         for gid, items in pending.items() for item in items if "_target_key" in item}
             self._pending_end_notifications = {}
-            self._active_notification_flush = pending
-            groups = list(pending.items())
+            self._active_notification_flush = remaining
             try:
-                for index, (group_id, notifications) in enumerate(groups):
-                    if not (getattr(self, "group_monitor_enabled", {}) or {}).get(str(group_id), True):
-                        pending.pop(group_id, None)
-                        continue
-                    try:
-                        failed = await self._send_merged_notification(group_id, notifications)
-                    except BaseException:
-                        self._active_notification_flush = {}
-                        for remaining_group, remaining in groups[index:]:
-                            unsent = []
-                            for n in remaining:
-                                target = n.get("_target_session")
-                                key = self._notification_event_key(n, target)
-                                if key not in getattr(self, "_sent_notification_events", {}):
-                                    unsent.append(n)
-                            enqueue_notifications(self, remaining_group, unsent)
-                        raise
-                    pending.pop(group_id, None)
-                    if failed:
-                        enqueue_notifications(self, group_id, failed)
+                await self._deliver_records(remaining, managed=True)
             finally:
                 self._active_notification_flush = {}
+                # 包括未开始的子任务、未知送达状态和暂时性失败；已结算项不在 remaining 中。
+                for gid, item in remaining.values():
+                    self._pending_end_notifications.setdefault(gid, []).append(item)
+                trim_notifications(self)

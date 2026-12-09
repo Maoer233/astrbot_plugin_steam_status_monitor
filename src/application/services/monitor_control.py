@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Optional
 import time
 
+from ...domain.monitoring.presence import is_online
 from ...shared.utils.notify_session import is_valid_group_id
 
 
@@ -32,6 +33,19 @@ class MonitorControlService:
         plugin.running_groups.discard(group_id)
         plugin._save_group_switches()
         plugin.next_poll_time.pop(group_id, None)
+        clear_presence = getattr(plugin, "_clear_presence_tracking", None)
+        if clear_presence is not None:
+            shared_sids = {
+                str(sid)
+                for gid in plugin.running_groups
+                if plugin.group_monitor_enabled.get(gid, True)
+                for sid in plugin.group_steam_ids.get(gid, [])
+            }
+            changed = False
+            for sid in set(map(str, plugin.group_steam_ids.get(group_id, []))) - shared_sids:
+                changed |= clear_presence(sid)
+            if changed:
+                plugin._save_presence_state()
         getattr(plugin, "_pending_end_notifications", {}).pop(group_id, None)
         tasks = getattr(plugin, "achievement_poll_tasks", {})
         for key in [k for k in list(tasks.keys()) if k[0] == group_id]:
@@ -96,7 +110,10 @@ class MonitorControlService:
             status = status_map.get(sid)
             if not status:
                 continue
-            plugin.group_last_states[group_id][sid] = status
+            # Manual hydration can initialize the game session, but an unknown
+            # Persona must not overwrite the group's last known Presence.
+            if is_online(status) is not None:
+                plugin.group_last_states[group_id][sid] = status
             await plugin.session_service.handle(
                 group_id,
                 sid,

@@ -1,14 +1,23 @@
 import asyncio
-import io
+import os
 import tempfile
 from typing import Optional
 
 from ...presentation.renderers.steam_list import render_steam_list_image
 from ...presentation.renderers.game_start import get_avatar_frame_url, get_avatar_frame_path
+from ...shared.config_policy import STYLE_GLASS, resolve_plugin_style
+from ...shared.message_images import image_bytes_result
 from ...shared.utils.mentions import qq_avatar_url
 from .player_status_view import PlayerStatusViewService, build_player_row
 
-__all__ = ["build_player_row", "handle_steam_list", "render_user_list_image", "list_parent"]
+__all__ = [
+    "build_player_row",
+    "handle_steam_list",
+    "render_user_list_bytes",
+    "render_user_list_image",
+    "list_parent",
+    "resolve_list_parent",
+]
 
 
 def list_parent(event):
@@ -22,9 +31,84 @@ def list_parent(event):
     return sender_name, url
 
 
-async def collect_list_assets(plugin, user_list, *, proxy=None):
-    steam_style = (getattr(plugin, "config", {}) or {}).get("enable_steam_style", False)
+def _find_cached_steam_avatar_url(plugin, sid: str, user_list=None) -> Optional[str]:
+    """优先从当前列表行或内存状态缓存中提取指定 SteamID 的头像 URL。"""
+    for row in (user_list or ()):
+        if isinstance(row, dict) and str(row.get("sid") or "") == sid:
+            url = str(row.get("avatar_url") or "").strip()
+            if url:
+                return url
+
+    last_states = getattr(plugin, "group_last_states", None) or {}
+    if isinstance(last_states, dict):
+        for group_map in last_states.values():
+            if not isinstance(group_map, dict):
+                continue
+            state = group_map.get(sid)
+            if isinstance(state, dict):
+                url = str(state.get("avatarfull") or state.get("avatar_url") or "").strip()
+                if url:
+                    return url
+    return None
+
+
+async def resolve_list_parent(plugin, event, user_list=None):
+    """解析列表顶栏展示信息：(发起者昵称, 首选头像URL, 绑定SteamID, 回退ID头像URL)。
+
+    规则：
+    1. 若发起者 ID 已在 _bind_data 中绑定 SteamID，则优先使用其绑定的 Steam 头像
+       （依次查找本轮 user_list -> group_last_states -> fetch_player_status -> 本地 sid 缓存）；
+    2. 若发起者未绑定 SteamID，或无法取得任何 Steam 头像，则回退使用当前发起者 ID 头像（如 QQ 头像）。
+    """
+    try:
+        raw_sender_id = event.get_sender_id()
+        sender_name = event.get_sender_name()
+    except Exception:
+        return None, None, None, None
+
+    sender_id = str(raw_sender_id or "").strip()
+    sender_avatar_url = qq_avatar_url(sender_id)
+    if not sender_id:
+        return sender_name, sender_avatar_url, None, sender_avatar_url
+
+    bind_data = getattr(plugin, "_bind_data", None) or {}
+    bind_info = bind_data.get(sender_id) if isinstance(bind_data, dict) else None
+    bound_sid = str((bind_info or {}).get("sid") or "").strip() if isinstance(bind_info, dict) else ""
+    if not bound_sid:
+        return sender_name, sender_avatar_url, None, sender_avatar_url
+
+    steam_avatar_url = _find_cached_steam_avatar_url(plugin, bound_sid, user_list=user_list)
+    if not steam_avatar_url:
+        fetcher = getattr(plugin, "fetch_player_status", None)
+        if callable(fetcher):
+            try:
+                status = await fetcher(bound_sid)
+                if isinstance(status, dict):
+                    steam_avatar_url = str(
+                        status.get("avatarfull") or status.get("avatar_url") or ""
+                    ).strip() or None
+            except Exception:
+                steam_avatar_url = None
+
+    if steam_avatar_url:
+        return sender_name, steam_avatar_url, bound_sid, sender_avatar_url
+
+    data_dir = str(getattr(plugin, "data_dir", "") or "")
+    if data_dir and os.path.exists(os.path.join(data_dir, "avatars", f"{bound_sid}.jpg")):
+        return sender_name, None, bound_sid, sender_avatar_url
+
+    return sender_name, sender_avatar_url, bound_sid, sender_avatar_url
+
+
+async def collect_list_assets(plugin, user_list, *, proxy=None, style=None):
+    cfg = getattr(plugin, "config", None) or {}
+    steam_style = cfg.get("enable_steam_style", False)
+    effective_style = resolve_plugin_style(cfg, override=style)
+    need_covers = (effective_style == STYLE_GLASS) or (not steam_style)
     from ...presentation.renderers.game_start import get_cover_path
+    from ...presentation.renderers.steam_list import MAX_LIST_ROWS
+
+    limit = asyncio.Semaphore(4)
 
     async def collect_user_assets(user):
         sid = user.get("sid", "")
@@ -50,15 +134,21 @@ async def collect_list_assets(plugin, user_list, *, proxy=None):
                 sgdb_api_key=getattr(plugin, "SGDB_API_KEY", None),
                 appid=gid,
                 proxy=proxy,
+                api_key=getattr(plugin, "API_KEY", None),
                 sgdb_api_base=getattr(plugin, "SGDB_API_BASE", None),
+                steam_api_base=getattr(plugin, "STEAM_API_BASE", None),
             )
-            if gid and not steam_style
+            if gid and need_covers
             else _async_none()
         )
         frame_path, cover_path = await asyncio.gather(frame_task, cover_task)
         return sid, frame_path, cover_path
 
-    assets = await asyncio.gather(*(collect_user_assets(user) for user in user_list))
+    async def bounded_assets(user):
+        async with limit:
+            return await collect_user_assets(user)
+
+    assets = await asyncio.gather(*(bounded_assets(user) for user in user_list[:MAX_LIST_ROWS]))
     avatar_frame_paths = {
         sid: frame_path for sid, frame_path, _ in assets if sid and frame_path
     }
@@ -72,10 +162,19 @@ async def _async_none():
     return None
 
 
-async def render_user_list_image(plugin, event, user_list, *, font_path: Optional[str] = None, proxy=None):
+async def render_user_list_bytes(plugin, event, user_list, *, font_path: Optional[str] = None, proxy=None, style: Optional[str] = None):
     proxy = plugin.proxy if proxy is None else proxy
-    avatar_frame_paths, covers, steam_style = await collect_list_assets(plugin, user_list, proxy=proxy)
-    parent_name, parent_avatar_url = list_parent(event)
+    effective_style = resolve_plugin_style(getattr(plugin, "config", None), override=style)
+    assets = collect_list_assets(plugin, user_list, proxy=proxy, style=effective_style)
+    parent_avatar_sid = parent_fallback_url = None
+    if effective_style == STYLE_GLASS:
+        (avatar_frame_paths, covers, steam_style), (
+            parent_name, parent_avatar_url, parent_avatar_sid, parent_fallback_url,
+        ) = await asyncio.gather(assets, resolve_list_parent(plugin, event, user_list=user_list))
+    else:
+        avatar_frame_paths, covers, steam_style = await assets
+        # 经典好友列表沿用发起者 QQ 头像；V3 卡片没有顶栏。
+        parent_name, parent_avatar_url = list_parent(event) if steam_style else (None, None)
     img_bytes = await render_steam_list_image(
         plugin.data_dir,
         user_list,
@@ -86,13 +185,22 @@ async def render_user_list_image(plugin, event, user_list, *, font_path: Optiona
         steam_style=steam_style,
         parent_name=parent_name,
         parent_avatar_url=parent_avatar_url,
+        parent_avatar_sid=parent_avatar_sid,
+        parent_fallback_url=parent_fallback_url,
+        style=effective_style,
+        version=getattr(plugin, "_plugin_version", None),
     )
-    if not img_bytes:
+    return img_bytes or None
+
+
+async def render_user_list_image(plugin, event, user_list, *, font_path: Optional[str] = None, proxy=None, style: Optional[str] = None):
+    """兼容旧路径调用；新命令使用 bytes，由组件持有图片。"""
+    png = await render_user_list_bytes(plugin, event, user_list, font_path=font_path, proxy=proxy, style=style)
+    if not png:
         return None
-    with io.BytesIO(img_bytes) as buf:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            tmp.write(buf.read())
-            return tmp.name
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+        tmp.write(png)
+        return tmp.name
 
 
 async def handle_steam_list(
@@ -114,8 +222,8 @@ async def handle_steam_list(
             group_id = "default"
     view = getattr(self, "player_status_view", None) or PlayerStatusViewService(self)
     user_list = await view.build_group_rows(group_id)
-    tmp_path = await render_user_list_image(self, event, user_list, font_path=font_path, proxy=proxy)
-    if tmp_path:
-        yield event.image_result(tmp_path)
+    png = await render_user_list_bytes(self, event, user_list, font_path=font_path, proxy=proxy)
+    if png:
+        yield image_bytes_result(event, png)
     else:
         yield event.plain_result("渲染图片失败")
