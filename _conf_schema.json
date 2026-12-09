@@ -78,10 +78,24 @@
     "hint": "开启后玩家游戏过程中解锁成就会推送通知，关闭则完全不轮询成就（修改后重启AstrBot生效）",
     "default": true
   },
-  "enable_steam_style": {
-    "description": "Steam列表渲染风格开关",
+  "image_render_style": {
+    "description": "全局图片渲染主题",
+    "type": "string",
+    "hint": "glass=毛玻璃极光主题（默认，覆盖全部卡片及上下线图片）；classic=经典原版主题（上下线恢复纯文本）。支持 WebUI 保存或 /steam style [glass|classic] 即时切换，无需重启",
+    "options": ["glass", "classic"],
+    "enum": ["glass", "classic"],
+    "default": "glass"
+  },
+  "enable_presence_image": {
+    "description": "上下线通知发送图片开关",
     "type": "bool",
-    "hint": "开启后 /steam list、/steamwho、/steam alllist 等列表图片使用新版steam风格；关闭则使用 V3.3.3 原卡片风格（含封面/群号/SteamID/下次轮询）。默认关闭（修改后重启AstrBot生效）",
+    "hint": "默认开启。仅在 glass 且允许发图时生效；classic 会保留偏好，不发送上下线图片。若同时关闭发字，上下线也不会推送（修改后立即生效）",
+    "default": true
+  },
+  "enable_steam_style": {
+    "description": "Steam列表经典模式渲染风格开关",
+    "type": "bool",
+    "hint": "仅在全局图片主题为 classic（经典原版）时生效：开启使用好友列表风格，关闭使用 V3.3.3 卡片风格（含封面/群号/SteamID/下次轮询）；主题为 glass 时统一使用毛玻璃列表风格（修改后立即生效）",
     "default": false
   },
   "enable_game_start_notify": {
@@ -105,13 +119,13 @@
   "enable_user_online_notify": {
     "description": "用户上线通知开关",
     "type": "bool",
-    "hint": "默认关闭。开启后监控玩家从离线变为在线时推送「已上线」纯文本通知；同一轮检测到开始游玩时不再重复推送。上线检测受轮询间隔影响，通常有 3–30 分钟延迟（修改后立即生效）",
+    "hint": "默认关闭。开启后监控玩家从离线变为在线时推送「已上线」通知（毛玻璃主题下支持渲染图片卡片）；同一轮检测到开始游玩时不再重复推送。上线检测受轮询间隔影响，通常有 3–30 分钟延迟（修改后立即生效）",
     "default": false
   },
   "enable_user_offline_notify": {
     "description": "用户下线通知开关",
     "type": "bool",
-    "hint": "默认关闭。开启后监控玩家从在线变为离线时推送「已离线」纯文本通知（附本次在线时长）；离线需连续 180 秒确认，窗口内回归不推送。Steam隐身状态无法识别（修改后立即生效）",
+    "hint": "默认关闭。开启后监控玩家从在线变为离线时推送「已离线」通知（附本次在线时长，毛玻璃主题下支持渲染图片卡片）；离线需连续 180 秒确认，窗口内回归不推送。Steam隐身状态无法识别（修改后立即生效）",
     "default": false
   },
   "notify_send_image": {

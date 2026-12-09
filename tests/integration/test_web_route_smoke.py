@@ -1,212 +1,186 @@
-"""WebUI GET 接口通路冒烟（只读）。
-
-用实盘 plugin_data 构造桩插件，自动枚举插件注册的全部 GET 路由，
-逐个调用 handler 并打印 route/status 表；依赖网络的路径用桩降级。
-运行：pytest tests/integration/test_web_route_smoke.py -q -s
-"""
+"""Exercise the registered GET handlers with synthetic data and no live SDK I/O."""
 import asyncio
+import base64
+import datetime
+import io
 import json
-import os
-import sys
-import time
-import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-if PLUGIN_DIR not in sys.path:
-    sys.path.insert(0, PLUGIN_DIR)
+import httpx
+from PIL import Image
+import pytest
 
-import src.presentation.web.admin_api as admin_module  # noqa: E402
-from src.presentation.renderers import rank as rank_renderer  # noqa: E402
-from src.presentation.web.admin_api import WebAdminAPI  # noqa: E402
-
-DEFAULT_DATA_DIR = os.path.abspath(
-    os.path.join(PLUGIN_DIR, "..", "..", "plugin_data", "steam_status_monitor_V3")
-)
+from src.domain.monitoring.state import MonitorStateStore
+from src.presentation.renderers import game_start
+from src.presentation.web import admin_api
 
 
-def _load(data_dir, name, default):
-    path = os.path.join(data_dir, name)
-    if not os.path.exists(path):
-        return default
-    with open(path, encoding="utf-8") as stream:
-        return json.load(stream)
+SID = "90000000000000001"
+GID = "90000001"
+APPID = "730"  # The connectivity diagnostics use this AppID themselves.
+GAME = "合成游戏"
+PLAYER = "合成玩家"
+AVATAR_URL = "https://avatars.invalid/player.png"
 
 
 class RecordingContext:
-    """记录 register_web_api 注册的全部路由。"""
-
     def __init__(self):
         self.routes = {}
 
     def register_web_api(self, path, handler, methods, description):
         for method in methods:
-            self.routes[(method, path)] = handler
+            key = (method, path)
+            assert key not in self.routes, f"重复路由：{key}"
+            self.routes[key] = handler
 
 
-class FakeRequest:
-    def __init__(self, query=None, match_info=None):
-        self.query = dict(query or {})
-        self.match_info = dict(match_info or {})
+class FixedTime(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, 7, 12, tzinfo=tz)
 
 
-async def _async_none(*_args, **_kwargs):
-    return None
+def _make_plugin(tmp_path):
+    covers = tmp_path / "covers"
+    covers.mkdir()
+    cover = covers / f"{APPID}.jpg"
+    with Image.new("RGB", (120, 56), (68, 150, 117)) as image:
+        image.save(cover)
+    avatars = tmp_path / "avatars"
+    avatars.mkdir()
+    with Image.new("RGB", (48, 48), (118, 125, 208)) as image:
+        image.save(avatars / f"{SID}.jpg")
+
+    day = "2026-12-07"
+    session_start = FixedTime(2026, 12, 7, 9, 10).timestamp()
+    state = MonitorStateStore(
+        group_steam_ids={GID: [SID]},
+        group_last_states={GID: {SID: {
+            "name": "Synthetic Steam Name", "personastate": 1, "gameid": APPID,
+            "gameextrainfo": GAME, "avatarfull": AVATAR_URL,
+        }}},
+    )
+    return SimpleNamespace(
+        data_dir=str(tmp_path),
+        config={},
+        proxy=None,
+        API_KEY="fixture-steam-key",
+        SGDB_API_KEY="fixture-sgdb-key",
+        STEAM_API_BASE="https://steam-api.invalid",
+        STEAM_STORE_BASE="https://steam-store.invalid",
+        SGDB_API_BASE="https://sgdb.invalid",
+        monitor_state=state,
+        group_steam_ids=state.group_steam_ids,
+        group_last_states=state.group_last_states,
+        push_groups={},
+        _bind_data={"91000001": {"sid": SID, "nickname": PLAYER}},
+        session_records={SID: [{
+            "date": day, "start_time": session_start, "end_time": session_start + 35 * 60,
+            "duration_min": 35, "gameid": APPID, "game_name": GAME,
+        }]},
+        play_records={day: {SID: {APPID: {"minutes": 35, "name": GAME}}}},
+        notify_sessions={GID: f"fixture:GroupMessage:{GID}"},
+        context=SimpleNamespace(get_platform_inst=lambda _: SimpleNamespace(
+            get_group_info=AsyncMock(return_value={"group_name": "合成群"}),
+        )),
+        get_game_cover_url=AsyncMock(return_value=str(cover)),
+    )
 
 
-def _make_plugin(data_dir):
-    plugin = SimpleNamespace()
-    plugin.data_dir = data_dir
-    plugin.config = {}
-    plugin.proxy = None
-    plugin.API_KEY = ""
-    plugin.group_steam_ids = _load(data_dir, "steam_groups.json", {})
-    plugin.push_groups = _load(data_dir, "push_groups.json", {})
-    plugin._bind_data = _load(data_dir, "bind_data.json", {})
-    plugin.session_records = _load(data_dir, "session_records.json", {})
-    plugin.play_records = _load(data_dir, "play_records.json", {})
-    plugin.notify_sessions = _load(data_dir, "notify_sessions.json", {})
-    plugin.running_groups = set(plugin.group_steam_ids)
-    plugin.group_monitor_enabled = {gid: True for gid in plugin.group_steam_ids}
-    plugin.ranking_service = None
-    plugin.group_last_states = {}
-    for name in os.listdir(data_dir):
-        if name.startswith("group_") and name.endswith("_states.json"):
-            gid = name[len("group_"):-len("_states.json")]
-            data = _load(data_dir, name, {})
-            if isinstance(data, dict):
-                plugin.group_last_states[gid] = {
-                    str(sid): state for sid, state in data.items() if isinstance(state, dict)
-                }
-    plugin.context = SimpleNamespace(get_platform_inst=lambda _platform: None)
+def _mock_http(monkeypatch):
+    real_client = httpx.AsyncClient
+    expected = {
+        ("steam-api.invalid", "/ISteamUser/GetPlayerSummaries/v2/"),
+        ("steam-store.invalid", "/api/appdetails"),
+        ("sgdb.invalid", "/api/v2/games/steam/385800"),
+    }
+    seen = []
 
-    async def _no_cover(gameid):
-        return None
+    def get(request):
+        key = (request.url.host, request.url.path)
+        seen.append(key)
+        assert request.method == "GET" and key in expected, f"unexpected mock request: {key}"
+        return httpx.Response(200, json={})
 
-    plugin.get_game_cover_url = _no_cover
-    return plugin
+    def offline_client(*_args, **_kwargs):
+        return real_client(transport=httpx.MockTransport(get), trust_env=False)
+
+    monkeypatch.setattr(httpx, "AsyncClient", offline_client)
+    return expected, seen
 
 
-class WebRouteSmokeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_all_get_routes_are_reachable(self):
-        data_dir = os.environ.get("STEAM_SMOKE_DATA_DIR", DEFAULT_DATA_DIR)
-        if not os.path.isdir(data_dir):
-            self.skipTest(f"plugin_data 不存在: {data_dir}")
-
-        plugin = _make_plugin(data_dir)
-        context = RecordingContext()
-
-        admin_stub = SimpleNamespace()
-
-        def _list_group_players(group_id):
-            gid = str(group_id)
-            direct = [str(sid) for sid in (plugin.group_steam_ids or {}).get(gid, [])]
-            pushed = [
-                str(sid)
-                for sid, targets in (plugin.push_groups or {}).items()
-                if gid in {str(target) for target in targets}
-            ]
-            states = (plugin.group_last_states or {}).get(gid, {})
-            players = []
-            for sid in dict.fromkeys(direct + pushed):
-                state = states.get(sid)
-                if not state:
-                    state = next(
-                        (
-                            group_states.get(sid, {})
-                            for group_states in (plugin.group_last_states or {}).values()
-                            if sid in group_states
-                        ),
-                        {},
-                    )
-                players.append({"sid": sid, "state": state})
-            return players
-
-        admin_stub.list_group_players = _list_group_players
-        api = WebAdminAPI(plugin, admin_service=admin_stub)
-        api.register_routes(context)
-
-        original_fetch_avatar = rank_renderer._fetch_avatar
-        original_list_commands = admin_module.list_commands
-        rank_renderer._fetch_avatar = _async_none
-
-        async def _empty_commands(*_args, **_kwargs):
-            return []
-
-        admin_module.list_commands = _empty_commands
-        try:
-            sid = next(iter(plugin.session_records), "") or "76561198000000000"
-            gid = next(iter(plugin.group_steam_ids), "") or "10000"
-            routes = sorted(
-                (path, handler)
-                for (method, path), handler in context.routes.items()
-                if method == "GET"
-            )
-            self.assertTrue(routes, "未捕获到任何 GET 路由")
-
-            rows = []
-            failures = []
-            for path, handler in routes:
-                if path.endswith("/test/steam"):
-                    rows.append((path, "SKIP(network)", 0.0, 0))
-                    continue
-
-                concrete = (
-                    path.replace("<steamid>", sid)
-                    .replace("<group_id>", gid)
-                    .replace("<gameid>", "730")
-                )
-                match_info = {"steamid": sid, "group_id": gid, "gameid": "730"}
-                query = {}
-                if path.endswith("/dashboard/rank-image"):
-                    query = {"days": "30", "offset": "0"}
-                elif path.endswith("/gantt/data"):
-                    query = {"days": "30", "offset": "0"}
-                elif path.endswith("/heatmap/data"):
-                    query = {"period": "30"}
-                elif path.endswith("/heatmap/player/<steamid>"):
-                    query = {"period": "90"}
-                elif path.endswith("/players/search"):
-                    query = {"q": ""}
-
-                started = time.perf_counter()
-                try:
-                    response = await asyncio.wait_for(
-                        handler.__wrapped__(FakeRequest(query, match_info)), timeout=30
-                    )
-                    status = getattr(response, "status_code", 200)
-                    body = getattr(response, "body", b"") or b""
-                    if status < 500 and body:
-                        if path.endswith("/heatmap/activity"):
-                            payload = json.loads(body.decode("utf-8"))
-                            self.assertEqual(len(payload.get("buckets", [])), 144)
-                            self.assertEqual(payload.get("bucket_minutes"), 10)
-                        elif path.endswith("/dashboard/rank-image"):
-                            payload = json.loads(body.decode("utf-8"))
-                            self.assertTrue(
-                                str(payload.get("data_url", "")).startswith(
-                                    "data:image/png;base64,"
-                                )
-                            )
-                    elapsed = (time.perf_counter() - started) * 1000
-                    rows.append((concrete, status, elapsed, len(body)))
-                    if status >= 500:
-                        failures.append((concrete, status, body[:200]))
-                except Exception as exc:  # noqa: BLE001
-                    elapsed = (time.perf_counter() - started) * 1000
-                    rows.append((concrete, f"EXC:{type(exc).__name__}", elapsed, 0))
-                    failures.append((concrete, type(exc).__name__, str(exc)[:300]))
-
-            print("\n=== GET 接口通路冒烟 ===")
-            for path, status, elapsed, size in rows:
-                print(f"{path:<66} {str(status):<10} {elapsed:8.1f}ms {size:>10}B")
-            print(f"合计 {len(rows)} 条，失败 {len(failures)} 条")
-
-            self.assertFalse(failures, f"存在失败路由: {failures}")
-        finally:
-            rank_renderer._fetch_avatar = original_fetch_avatar
-            admin_module.list_commands = original_list_commands
+def _assert_png(data_url):
+    header, encoded = data_url.split(",", 1)
+    assert header == "data:image/png;base64"
+    with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as img:
+        img.load()
+        assert img.format == "PNG"
+        assert img.width == 680 and img.height > 200
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.asyncio
+async def test_all_get_routes_are_reachable(tmp_path, monkeypatch, steam_render_font):
+    monkeypatch.setattr(datetime, "datetime", FixedTime)
+    monkeypatch.setattr(admin_api, "datetime", FixedTime)
+    monkeypatch.setattr(admin_api, "list_commands", AsyncMock(return_value=[]))
+    monkeypatch.setattr(game_start, "get_sgdb_vertical_cover", AsyncMock(
+        return_value="https://sgdb.invalid/fixture-cover.jpg",
+    ))
+    expected_http, seen_http = _mock_http(monkeypatch)
+    plugin = _make_plugin(tmp_path)
+    context = RecordingContext()
+    admin_api.WebAdminAPI(plugin).register_routes(context)
+    prefix = f"/{admin_api.PLUGIN_NAME}"
+    queries = {
+        "/dashboard/rank-image": {"days": "30"},
+        "/gantt/data": {"days": "30"},
+        "/heatmap/data": {"period": "30", "group_id": GID},
+        "/heatmap/player/<steamid>": {"period": "90"},
+        "/players/search": {"q": PLAYER},
+    }
+    match_info = {"steamid": SID, "group_id": GID, "gameid": APPID}
+    results = {}
+    for (method, route), handler in sorted(context.routes.items()):
+        if method != "GET":
+            continue
+        path = route.removeprefix(prefix)
+        # Call the registered safe_api wrapper too; only its SDK request context
+        # is stubbed. No dashboard server, bot config or production data is used.
+        request = SimpleNamespace(query=queries.get(path, {}), path_params=match_info)
+        with monkeypatch.context() as request_context:
+            request_context.setattr(admin_api, "request", request)
+            response = await asyncio.wait_for(handler(), timeout=30)
+        assert response.status_code == 200, (route, response.status_code, response.body)
+        payload = json.loads(response.body)
+        assert isinstance(payload, dict), route
+        results[path] = payload
+
+    # A successful HTTP status cannot hide an empty/error payload on key paths.
+    stats = results["/dashboard/stats"]
+    assert stats["total_groups"] == stats["today_active_players"] == stats["online_players"] == 1
+    assert stats["top_players_today"] == [{"sid": SID, "name": PLAYER, "minutes": 35}]
+    _assert_png(results["/dashboard/rank-image"]["data_url"])
+    assert results["/gantt/data"]["players"][0]["sessions"][0]["duration_min"] == 35
+    assert results["/heatmap/data"]["heatmap_data"]["2026-12-07"] == 35
+    assert results["/heatmap/player/<steamid>"]["name"] == PLAYER
+    activity = results["/heatmap/activity"]
+    assert len(activity["buckets"]) == 144 and activity["bucket_minutes"] == 10
+    assert results["/groups"]["groups"][GID][0]["sid"] == SID
+    assert results["/groups/names"] == {"group_names": {GID: "合成群"}}
+    assert results["/groups/<group_id>/players"]["players"][0]["sid"] == SID
+    assert results["/bindings"]["bindings"][0]["steamid"] == SID
+    assert results["/push/settings"]["all_groups"] == [GID]
+    assert results["/settings"]["image_render_style"] == "glass"
+    assert "qq_official_secret" in results["/qq-official/settings"]
+    assert results["/permissions"] == {"commands": []}
+    assert results["/players/search"]["results"][0]["sid"] == SID
+    assert results["/players/avatar/<steamid>"] == {"steamid": SID, "avatar_url": AVATAR_URL}
+    assert results["/players/info/<steamid>"]["total_minutes"] == 35
+    assert results["/games/cover/<gameid>"]["data_url"].startswith("data:image/jpeg;base64,")
+    assert results["/test/cover"]["cover"] == "ok"
+    assert results["/test/steamid/<steamid>"]["from_cache"] is True
+    assert results["/test/steam"] == dict.fromkeys(
+        ("steam_api", "steam_store", "cover_horizontal", "sgdb", "sgdb_cover"), "ok",
+    )
+    assert set(seen_http) == expected_http and len(seen_http) == len(expected_http)

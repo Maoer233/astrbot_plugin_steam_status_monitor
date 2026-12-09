@@ -164,6 +164,21 @@ class SteamStoreStructuredErrorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("CNY", price["currency"])
         self.assertEqual("CN", price["region"])
 
+    async def test_missing_final_falls_back_to_explicit_zero(self):
+        _ScriptedClient.responses = [
+            _payload(True, price_overview={"currency": "CNY", "initial": 24900}),
+            _payload(True, price_overview={"currency": "HKD", "final": 0}),
+        ]
+        client = FakeSteam()
+        with patch("src.infrastructure.clients.steam.httpx.AsyncClient", _ScriptedClient):
+            price = await client.fetch_region_price("1034140", country="CN")
+
+        self.assertEqual("HK", price["region"])
+        self.assertEqual("HKD", price["currency"])
+        self.assertEqual(0, price["current_price"])
+        self.assertIsNone(price["current_regular"])
+        self.assertEqual([{"region": "CN", "code": "NO_PRICE"}], price["errors"])
+
     async def test_missing_product_does_not_look_like_network_failure(self):
         _ScriptedClient.responses = [_FakeResponse({}) for _ in range(10)]
         client = FakeSteam()
@@ -416,19 +431,21 @@ class SteamReviewMigrationTests(unittest.IsolatedAsyncioTestCase):
         ]
         client = FakeSteam()
         original = client._review_summary
-        calls = {"n": 0}
 
-        async def flaky(appid, language="all"):
-            calls["n"] += 1
-            if calls["n"] == 1:
+        async def flaky(appid, language=None):
+            if language is None:
                 raise RuntimeError("reviews exploded")
             return await original(appid, language)
 
         client._review_summary = flaky
-        reviews = await client.fetch_game_reviews_both("570")
+        with patch("src.infrastructure.clients.steam.httpx.AsyncClient", _ScriptedClient):
+            reviews = await client.fetch_game_reviews_both("570")
 
         self.assertIsNone(reviews["all"])
         self.assertEqual("特别好评", reviews["schinese"]["text"])
+        self.assertEqual(1, len(_ScriptedClient.calls))
+        params = _ScriptedClient.calls[0][1]
+        self.assertEqual(["schinese"], json.loads(params["input_json"])["languages"])
 
     async def test_superscript_appid_does_not_escape(self):
         """isdigit() 接受域比 int() 宽：'²' 必须被拦在请求之外，不能抛穿。"""

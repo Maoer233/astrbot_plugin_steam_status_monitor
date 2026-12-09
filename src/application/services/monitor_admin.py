@@ -336,10 +336,9 @@ class MonitorAdminService:
             pending[group_id] = [item for item in pending[group_id] if str(item.get("sid", item.get("steamid", ""))) != steam_id]
             if not pending[group_id]:
                 pending.pop(group_id, None)
-        sid_key = str(steam_id)
-        getattr(self._plugin, "_presence_online_since", {}).pop(sid_key, None)
-        getattr(self._plugin, "_presence_pending_offline", {}).pop(sid_key, None)
-        getattr(self._plugin, "_presence_settled_offline_at", {}).pop(sid_key, None)
+        clear_presence = getattr(self._plugin, "_clear_presence_tracking", None)
+        if clear_presence is not None:
+            clear_presence(steam_id)
         for attr in ("achievement_poll_tasks", "achievement_snapshots", "achievement_fail_count"):
             cache = getattr(self._plugin, attr, {})
             for key in list(cache):
@@ -476,10 +475,10 @@ class MonitorAdminService:
         remaining_sids = {
             str(sid) for ids in self.groups.values() for sid in ids
         }
-        for sid in removed_sids - remaining_sids:
-            getattr(plugin, "_presence_online_since", {}).pop(sid, None)
-            getattr(plugin, "_presence_pending_offline", {}).pop(sid, None)
-            getattr(plugin, "_presence_settled_offline_at", {}).pop(sid, None)
+        clear_presence = getattr(plugin, "_clear_presence_tracking", None)
+        if clear_presence is not None:
+            for sid in removed_sids - remaining_sids:
+                clear_presence(sid)
         plugin._save_group_steam_ids()
         plugin._save_push_groups()
         plugin._save_notify_session()
@@ -512,9 +511,9 @@ class MonitorAdminService:
         getattr(plugin, "_session_meta", {}).clear()
         plugin.group_recent_games.clear()
         plugin._pending_end_notifications.clear()
-        getattr(plugin, "_presence_online_since", {}).clear()
-        getattr(plugin, "_presence_pending_offline", {}).clear()
-        getattr(plugin, "_presence_settled_offline_at", {}).clear()
+        clear_presence = getattr(plugin, "_clear_presence_tracking", None)
+        if clear_presence is not None:
+            clear_presence()
         getattr(plugin, "notify_sessions", {}).clear()
         plugin._save_group_steam_ids()
         plugin._save_push_groups()

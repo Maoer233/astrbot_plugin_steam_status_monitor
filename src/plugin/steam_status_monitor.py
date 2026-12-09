@@ -52,7 +52,7 @@ class SteamStatusMonitorV3(
             logger.error("当前插件已在运行中。请重启astrbot而非重载插件")
             return
         self._ssm_running = True
-        self._plugin_version = "4.14.0"
+        self._plugin_version = "4.15.0"
         self.context = context
         # 分群管理：所有状态数据均以 group_id 为 key
         self.group_steam_ids = {}         # {group_id: [steamid, ...]}
@@ -70,7 +70,7 @@ class SteamStatusMonitorV3(
         # 即使加载过程异常，轮询/结算路径也不会因属性缺失而崩溃。
         self._presence_online_since = {}
         self._presence_pending_offline = {}
-        self._presence_settled_offline_at = {}
+        self._presence_known_online = {}  # Last valid Steam observations in this process.
         # 数据持久化目录：统一到 AstrBot 规范的 data/plugin_data/<plugin_name>/；
         # 升级后首次启动自动迁移旧目录 data/steam_status_monitor/ 的数据（仅一次，旧目录保留作备份）
         from ..infrastructure.persistence.data_dir import ensure_plugin_data_dir
@@ -108,7 +108,7 @@ class SteamStatusMonitorV3(
         self._auto_fill_notify_sessions()
         # --- 新增：重启后自动恢复所有群的轮询 ---
         if hasattr(self, 'notify_sessions') and self.notify_sessions and self.API_KEY and self.group_steam_ids:
-            logger.info(f"[SteamStatusMonitor] 检测到 notify_sessions={self.notify_sessions}，自动启动监控轮询")
+            logger.info("[SteamStatusMonitor] 已配置通知目标，自动恢复监控轮询")
             for group_id in self.notify_sessions:
                 if group_id in self.group_steam_ids and self.group_monitor_enabled.get(group_id, True):
                     self.running_groups.add(group_id)
@@ -118,12 +118,11 @@ class SteamStatusMonitorV3(
         self._data_dirty = False          # 有变更待保存
         self._last_save_time = time.time() # 上次保存时间戳
         self._save_interval = 300          # 节流间隔（秒），300秒=5分钟
-        # --- 插件启动时间戳 + 启动初始化期间的"陈旧群"标记（init 完成后清空） ---
-        self._startup_time = time.time()
-        self._startup_stale_groups = {}
-        # 保存任务引用，便于 terminate 时取消，防止重载/禁用后残留多实例并发
-        self._poll_loop_task = asyncio.create_task(self.global_poll_and_log_loop())
+        self._startup_time = time.time()  # Used by the group-state freshness helper.
+        # 主循环等待初始化任务完成，避免整分轮询抢在启动基线之前播报。
+        # 两个任务仍独立保留引用，由 terminate 统一取消。
         self._init_poll_task = asyncio.create_task(self.init_poll_time_once())
+        self._poll_loop_task = asyncio.create_task(self.global_poll_and_log_loop())
         self._load_push_groups()  # <--- 修复：确保push_groups属性初始化
         # --- 排行榜功能：游玩时长记录 + 去重缓存 + 每日推送开关 ---
         self.play_records = {}              # {date_str: {steamid: {gameid: {name, minutes}}}}
@@ -303,6 +302,13 @@ class SteamStatusMonitorV3(
             yield result
 
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("steam style")
+    async def steam_style(self, event: AstrMessageEvent, target_style: str = ""):
+        '''查看或一键切换全局图片渲染主题（glass=毛玻璃 / classic=经典）'''
+        async for result in ops.style(self, event, target_style):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("steam rs")
     async def steam_rs(self, event: AstrMessageEvent):
         '''清除所有状态并初始化（重启插件用）'''
@@ -401,31 +407,38 @@ class SteamStatusMonitorV3(
             yield result
 
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("steam test_presence_render")
+    async def steam_test_presence_render(self, event: AstrMessageEvent, steamid: str, kind: str = "online", duration_min: float = 120):
+        '''测试用户上线/下线图片渲染（steam test_presence_render [steamid] [online|offline] [时长分钟可选]）'''
+        async for result in ops.test_presence_render(self, event, steamid, kind, duration_min):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("steam test_achievement_render")
-    async def steam_test_achievement_render(self, event: AstrMessageEvent, steamid: str, gameid: int, count: int = 3):
-        '''测试成就消息渲染效果（steam test_achievement_render [steamid] [gameid] [数量]）'''
-        async for result in ops.test_achievement_render(self, event, steamid, gameid, count):
+    async def steam_test_achievement_render(self, event: AstrMessageEvent, steamid: str, gameid: int, count: int = 3, style: str = ""):
+        '''测试成就消息渲染效果（steam test_achievement_render [steamid] [gameid] [数量] [glass|classic可选]）'''
+        async for result in ops.test_achievement_render(self, event, steamid, gameid, count, style):
             yield result
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("steam test_game_start_render")
-    async def test_game_start_render(self, event: AstrMessageEvent, steamid: str, gameid: int):
-        '''测试开始游戏图片渲染效果（steam test_game_start_render [steamid] [gameid]）'''
-        async for result in ops.test_game_start_render(self, event, steamid, gameid):
+    async def test_game_start_render(self, event: AstrMessageEvent, steamid: str, gameid: int, style: str = ""):
+        '''测试开始游戏图片渲染效果（steam test_game_start_render [steamid] [gameid] [glass|classic可选]）'''
+        async for result in ops.test_game_start_render(self, event, steamid, gameid, style):
             yield result
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("steam test_game_end_render")
-    async def steam_test_game_end_render(self, event: AstrMessageEvent, steamid: str, gameid: int, duration_min: float = 120, end_time: str = None, tip_text: str = None):
-        '''测试游戏结束图片渲染（steam test_game_end_render [steamid] [gameid] [时长分钟] [结束时间 可选] [提示 可选]）'''
-        async for result in ops.test_game_end_render(self, event, steamid, gameid, duration_min, end_time, tip_text):
+    async def steam_test_game_end_render(self, event: AstrMessageEvent, steamid: str, gameid: int, duration_min: float = 120, end_time: str = None, tip_text: str = None, style: str = ""):
+        '''测试游戏结束图片渲染（steam test_game_end_render [steamid] [gameid] [时长分钟] [结束时间 可选] [提示 可选] [glass|classic可选]）'''
+        async for result in ops.test_game_end_render(self, event, steamid, gameid, duration_min, end_time, tip_text, style):
             yield result
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("steam test_owned_render")
-    async def steam_test_owned_render(self, event: AstrMessageEvent, steamid: str, appid: int, mode: str = ""):
-        '''测试新入库播报富卡渲染（steam test_owned_render [steamid] [appid] [plain]）'''
-        async for result in ops.test_owned_render(self, event, steamid, appid, mode):
+    async def steam_test_owned_render(self, event: AstrMessageEvent, steamid: str, appid: int, mode: str = "", style: str = ""):
+        '''测试新入库播报富卡渲染（steam test_owned_render [steamid] [appid] [plain|glass|classic]）'''
+        async for result in ops.test_owned_render(self, event, steamid, appid, mode, style):
             yield result
 
     @filter.permission_type(filter.PermissionType.ADMIN)

@@ -2,7 +2,12 @@ import json
 import subprocess
 import sys
 
+from .settings_update import (
+    SettingsSaveError, commit_runtime_patch, parse_setting,
+    parse_smart_poll_intervals, public_update_value,
+)
 from ..infrastructure.clients.itad import ITADClient
+from ..shared.config_policy import BOOL_DEFAULTS, DEFAULT_RENDER_STYLE, parse_bool, parse_render_style
 from ..shared.logging import logger, register_sensitive_values
 from ..shared.network import configure_tls
 from ..shared.paths import CONFIG_PATH
@@ -10,7 +15,7 @@ from ..shared.paths import CONFIG_PATH
 
 def load_config_dict(config=None):
     """读 AstrBot 配置；空则回退本地 config.json。"""
-    if config:
+    if config is not None:
         return config
     try:
         with open(str(CONFIG_PATH), "r", encoding="utf-8") as f:
@@ -31,12 +36,6 @@ def migrate_legacy_steam_ids(config):
     return config
 
 
-def parse_smart_poll_intervals(raw_intervals):
-    if isinstance(raw_intervals, str):
-        return [int(x.strip()) for x in raw_intervals.split(",") if x.strip()]
-    return list(raw_intervals)
-
-
 def ensure_socks_support(proxy):
     """仅在用户配置了 SOCKS 代理时，确保 socksio 可用。
 
@@ -54,7 +53,7 @@ def ensure_socks_support(proxy):
         import socksio  # noqa: F401
     except ImportError:
         # 非新依赖：socksio 由 requirements.txt 的 httpx[socks] 提供，这里只是兜底安装
-        logger.info(f"[SteamStatusMonitor] 检测到 SOCKS 代理 ({proxy})，socksio 未安装，尝试自动安装...")
+        logger.info("[SteamStatusMonitor] 检测到 SOCKS 代理，socksio 未安装，尝试自动安装...")
         try:
             subprocess.check_call(
                 [sys.executable, "-m", "pip", "install", "httpx[socks]", "-q"],
@@ -73,8 +72,25 @@ def apply_runtime_config(plugin, config=None):
     """把配置写到插件运行时属性，不拉任务、不落盘。"""
     config = migrate_legacy_steam_ids(load_config_dict(config))
     plugin.config = config
+    for key, default in BOOL_DEFAULTS.items():
+        if key not in config:
+            continue
+        try:
+            config[key] = parse_bool(config[key])
+        except ValueError:
+            logger.warning("配置 %s 不是有效布尔值，使用默认值", key)
+            config[key] = default
+    try:
+        config["image_render_style"] = parse_render_style(
+            config.get("image_render_style", DEFAULT_RENDER_STYLE)
+        )
+    except ValueError:
+        logger.warning("配置 image_render_style 无效，使用默认值")
+        config["image_render_style"] = DEFAULT_RENDER_STYLE
     plugin.API_KEY = config.get("steam_api_key", "")
-    register_sensitive_values(plugin.API_KEY, config.get("sgdb_api_key", ""))
+    register_sensitive_values(*(config.get(key) for key in (
+        "steam_api_key", "sgdb_api_key", "itad_api_key", "qq_official_secret",
+    )))
     plugin.SSL_CA_FILE = config.get("ssl_ca_file", "")
     try:
         configure_tls(plugin.SSL_CA_FILE)
@@ -102,19 +118,33 @@ def apply_runtime_config(plugin, config=None):
     plugin.poll_interval_mid_sec = config.get("poll_interval_mid_sec", 600)
     plugin.poll_interval_long_sec = config.get("poll_interval_long_sec", 1800)
     plugin.detailed_poll_log = config.get("detailed_poll_log", True)
-    plugin.smart_poll_intervals = parse_smart_poll_intervals(
-        config.get("smart_poll_intervals", "1,3,5,10,20,30")
-    )
+    try:
+        plugin.smart_poll_intervals = parse_smart_poll_intervals(
+            config.get("smart_poll_intervals", "1,3,5,10,20,30")
+        )
+    except ValueError:
+        logger.warning("配置 smart_poll_intervals 无效，使用默认值")
+        plugin.smart_poll_intervals = [1, 3, 5, 10, 20, 30]
     config["smart_poll_intervals"] = ",".join(str(x) for x in plugin.smart_poll_intervals)
     plugin.max_achievement_notifications = config.get("max_achievement_notifications", 5)
     plugin.rank_push_hour = config.get("rank_push_hour", 8)
     plugin.rank_push_minute = config.get("rank_push_minute", 30)
-    # 静默时段：旧配置缺键时补默认值，保证闸门与 WebUI 读到一致的字符串
+    # 静默时段与渲染主题：旧配置缺键时补默认值，保证闸门、渲染器与 WebUI 读到一致的默认状态
     config.setdefault("notify_quiet_hours", "0,0")
+    config.setdefault("enable_presence_image", True)
     ensure_socks_support(plugin.proxy)
     return config
 
 
+RENDER_STYLE_HOT_KEYS = {
+    "image_render_style",
+    "enable_presence_image",
+    "enable_steam_style",
+    "enable_user_online_notify",
+    "enable_user_offline_notify",
+    "notify_send_image",
+    "notify_send_text",
+}
 OWNED_GAMES_HOT_KEYS = {
     "enable_owned_games_notify",
     "owned_games_include_free",
@@ -130,62 +160,16 @@ OWNED_GAMES_HOT_KEYS = {
     "owned_games_compact_max_pages",
     "owned_games_compact_cover_concurrency",
 }
-_OWNED_BOOL_KEYS = {"enable_owned_games_notify", "owned_games_include_free"}
-_OWNED_INT_KEYS = {
-    "owned_games_poll_interval",
-    "owned_games_max_per_notify",
-    "owned_games_daily_budget",
-    "owned_games_grace_days",
-    "owned_games_auto_compact_threshold",
-    "owned_games_compact_page_size",
-    "owned_games_compact_max_pages",
-    "owned_games_compact_cover_concurrency",
-}
-_TRUE_WORDS = {"1", "true", "on", "yes", "开启", "启用"}
 
 
 def apply_hot_update(plugin, key, value):
-    """/steam set 热更新：改 config 并同步已暴露的运行时属性。"""
-    if key not in plugin.config and key not in OWNED_GAMES_HOT_KEYS:
-        return False, f"无效参数: {key}"
-    old = plugin.config.get(key)
-    if key in OWNED_GAMES_HOT_KEYS:
-        # 游戏库新入库相关配置：老配置尚未合并新键时也允许热更新；
-        # 服务每轮直接读取 plugin.config，改后无需重启即可生效。
-        if key in _OWNED_BOOL_KEYS:
-            value = str(value).strip().lower() in _TRUE_WORDS
-        elif key in _OWNED_INT_KEYS:
-            try:
-                value = int(str(value).strip())
-            except Exception:
-                return False, "类型错误，应为整数"
-        else:
-            value = str(value).strip()
-    elif key == "smart_poll_intervals":
-        value_list = parse_smart_poll_intervals(value)
-        value = ",".join(str(x) for x in value_list)
-        plugin.smart_poll_intervals = value_list
-    elif isinstance(old, int):
-        try:
-            value = int(value)
-        except Exception:
-            return False, "类型错误，应为整数"
-    elif isinstance(old, float):
-        try:
-            value = float(value)
-        except Exception:
-            return False, "类型错误，应为浮点数"
-    elif isinstance(old, list):
-        value = [int(x.strip()) for x in value.split(",") if x.strip()]
-    plugin.config[key] = value
-    plugin.API_KEY = plugin.config.get("steam_api_key", "")
-    plugin.STEAM_IDS = plugin.config.get("steam_ids", [])
-    plugin.RETRY_TIMES = plugin.config.get("retry_times", 3)
-    plugin.GROUP_ID = plugin.config.get("notify_group_id", None)
-    plugin.fixed_poll_interval = plugin.config.get("fixed_poll_interval", 0)
-    plugin.smart_poll_intervals = parse_smart_poll_intervals(
-        plugin.config.get("smart_poll_intervals", "1,3,5,10,20,30")
-    )
-    if hasattr(plugin.config, "save_config"):
-        plugin.config.save_config()
-    return True, f"已设置 {key} = {value}"
+    """/steam set 热更新：校验后只保存一次，不在回复中回显秘密。"""
+    if (key not in plugin.config and key not in OWNED_GAMES_HOT_KEYS
+            and key not in RENDER_STYLE_HOT_KEYS and key not in BOOL_DEFAULTS):
+        return False, "无效参数"
+    try:
+        value = parse_setting(key, value, plugin.config.get(key))
+        commit_runtime_patch(plugin, {key: value})
+    except (ValueError, SettingsSaveError) as exc:
+        return False, str(exc)
+    return True, f"已设置 {key}{public_update_value(key, value)}"

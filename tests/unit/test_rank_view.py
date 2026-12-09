@@ -1,7 +1,8 @@
 import unittest
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from src.application.services.rank_view import (
     RankViewService,
@@ -141,8 +142,8 @@ class RankViewTests(unittest.IsolatedAsyncioTestCase):
         view = RankViewService(plugin)
         calls = []
 
-        async def render_aggregated(*, days, period_label, group_id, base_day_offset):
-            calls.append(group_id)
+        async def render_aggregated(*, days, period_label, group_id, base_day_offset, style):
+            calls.append((group_id, style))
             if group_id == "111":
                 return None
             return "rank.png"
@@ -151,6 +152,59 @@ class RankViewTests(unittest.IsolatedAsyncioTestCase):
         view.send_rank_image = send_message
         with patch("src.application.services.rank_view.os.unlink"):
             await view.push_daily()
-        self.assertEqual(["111", "222"], calls)
+        self.assertEqual([("111", "glass"), ("222", "glass")], calls)
         self.assertEqual(1, len(sent))
         self.assertEqual("qq:GroupMessage:0_222", sent[0][0])
+
+    async def test_daily_theme_switch_only_applies_to_new_requests(self):
+        for global_rank in (False, True):
+            with self.subTest(global_rank=global_rank):
+                plugin = SimpleNamespace(
+                    config={"image_render_style": "classic"},
+                    rank_push_groups=["111", "222"],
+                    rank_push_all=global_rank,
+                    notify_sessions={gid: f"qq:GroupMessage:0_{gid}" for gid in ("111", "222")},
+                    ranking_service=SimpleNamespace(
+                        target_sids=lambda group: group,
+                        aggregate=lambda *, days, sids, base_day_offset: [{"sid": sids or "all"}],
+                    ),
+                    data_dir="unused",
+                    proxy=None,
+                )
+                view = RankViewService(plugin)
+                view.enrich = AsyncMock()
+                view.collect_frames = AsyncMock(return_value={})
+                rendered, sent, paths = [], [], []
+
+                async def render(data_dir, rows, label, *, style, **kwargs):
+                    rendered.append((rows[0]["sid"], label, style))
+                    return style.encode("ascii")
+
+                async def send(session, image_path):
+                    path = Path(image_path)
+                    paths.append(path)
+                    sent.append((session, path.read_text(encoding="ascii")))
+                    if len(sent) == 1:
+                        plugin.config["image_render_style"] = "glass"
+
+                view.send_rank_image = send
+                with (
+                    patch("src.application.services.rank_view.render_rank_image", render),
+                    patch("src.application.services.rank_view.resolve_font_path", return_value=None),
+                ):
+                    await view.push_daily()
+                    self.assertEqual(["classic", "classic"], [style for _, style in sent])
+                    groups = ["all"] if global_rank else ["111", "222"]
+                    self.assertEqual([(gid, "昨日", "classic") for gid in groups], rendered)
+                    self.assertEqual(global_rank, paths[0] == paths[1])
+                    self.assertFalse(any(path.exists() for path in paths))
+
+                    interactive = await view.render_aggregated_bytes(days=1, period_label="今日", group_id="111")
+                    self.assertEqual(b"glass", interactive)
+                    self.assertEqual(("111", "今日", "glass"), rendered[-1])
+
+                    rendered.clear()
+                    await view.push_daily()
+                    self.assertEqual([(gid, "昨日", "glass") for gid in groups], rendered)
+                    self.assertEqual(["classic", "classic", "glass", "glass"], [style for _, style in sent])
+                    self.assertFalse(any(path.exists() for path in paths))

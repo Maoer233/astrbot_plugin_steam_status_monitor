@@ -9,6 +9,3 @@ Pillow>=9.5,<14
 
 # 图片自动边界检测（crop_image_auto）
 numpy>=1.21,<3
-
-# 测试框架（异步测试支持）
-pytest-asyncio>=0.21,<1

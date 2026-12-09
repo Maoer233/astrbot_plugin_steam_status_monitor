@@ -10,6 +10,9 @@ from ...shared.utils.price import (
     CURRENCY_REGION,
     extract_steam_appid,
     is_store_region_locked,
+    normalize_price_currency,
+    price_amount,
+    steam_store_price_fields,
     store_region_candidates,
     summary_to_currency,
 )
@@ -141,9 +144,10 @@ class PriceQueryService:
         include_reviews: Optional[bool] = None,
     ) -> PriceCard:
         started = asyncio.get_running_loop().time()
+        settings = self._settings()
         core_deadline = started + self.CORE_BUDGET_SECONDS
         core_task = asyncio.create_task(
-            self._build_core_card(game, include_itad=include_itad, deadline=core_deadline)
+            self._build_core_card(game, settings=settings, include_itad=include_itad, deadline=core_deadline)
         )
         try:
             card = await asyncio.wait_for(core_task, self.CORE_BUDGET_SECONDS)
@@ -164,6 +168,7 @@ class PriceQueryService:
                 await self._attach_enhancements(
                     card,
                     game,
+                    settings=settings,
                     include_itad=include_itad,
                     include_reviews=include_reviews,
                     deadline=enhancement_deadline,
@@ -177,52 +182,56 @@ class PriceQueryService:
         return card
 
     @staticmethod
+    def _has_current_price(summary: dict) -> bool:
+        return price_amount(summary.get("current_price")) is not None and bool(
+            normalize_price_currency(summary.get("currency"))
+        )
+
+    @classmethod
     def _select_current_price(
+        cls,
         detail: Optional[dict],
         summary: dict,
         *,
         requested_region: str = "",
         region_prices: Optional[dict] = None,
+        target_currency: Optional[str] = None,
     ) -> dict:
         requested = str(requested_region or "").upper()
-        primary = (region_prices or {}).get(requested) or {}
-        if summary.get("current_price") is not None:
-            actual = str(summary.get("region") or requested).upper()
-            return {
-                "value": summary.get("current_price"),
-                "regular": summary.get("current_regular"),
-                "currency": summary.get("currency") or "",
-                "cut": summary.get("cut") or 0,
-                "source": "itad_steam",
+        detail = detail or {}
+        region_prices = region_prices or {}
+        store = steam_store_price_fields(detail.get("price_overview"))
+        if target_currency:
+            store = summary_to_currency(store, target_currency)
+        store["region"] = detail.get("_store_region")
+        store["is_fallback"] = detail.get("_store_fallback")
+        fallback = next((row for row in region_prices.values() if row.get("requested_region") == requested), {})
+        fallback_price = None
+        for price, source in (
+            (summary, "itad_steam"),
+            (region_prices.get(requested) or {}, "steam_store"),
+            (store, "steam_store"),
+            (fallback, "steam_store"),
+        ):
+            if not cls._has_current_price(price):
+                continue
+            actual = str(price.get("actual_region") or price.get("region") or requested).upper()
+            selected = {
+                "value": price_amount(price.get("current_price")),
+                "regular": price_amount(price.get("current_regular")),
+                "currency": normalize_price_currency(price.get("currency")),
+                "cut": price.get("cut") or 0,
+                "source": source,
                 "requested_region": requested,
                 "actual_region": actual,
-                "is_fallback": bool(requested and actual and actual != requested),
+                "is_fallback": bool(price.get("is_fallback") or (requested and actual != requested)),
             }
-        if primary.get("current_price") is not None:
-            return {
-                "value": primary.get("current_price"),
-                "regular": primary.get("current_regular"),
-                "currency": primary.get("currency") or "",
-                "cut": primary.get("cut") or 0,
-                "source": "steam_store",
-                "requested_region": requested,
-                "actual_region": requested,
-                "is_fallback": False,
-            }
-        price = (detail or {}).get("price_overview") or {}
-        if price:
-            actual = str((detail or {}).get("_store_region") or requested).upper()
-            return {
-                "value": price.get("final", 0) / 100,
-                "regular": price.get("initial", 0) / 100,
-                "currency": price.get("currency") or "",
-                "cut": price.get("discount_percent") or 0,
-                "source": "steam_store",
-                "requested_region": requested,
-                "actual_region": actual,
-                "is_fallback": bool((detail or {}).get("_store_fallback") or (requested and actual != requested)),
-            }
-        return {
+            if not selected["is_fallback"]:
+                return selected
+            # ITAD 主区没有 Steam deal，不代表 Steam 商店主区没有价。
+            if fallback_price is None:
+                fallback_price = selected
+        return fallback_price or {
             "value": None,
             "regular": None,
             "currency": "",
@@ -235,22 +244,16 @@ class PriceQueryService:
 
     @staticmethod
     def _select_history_low(summary: dict) -> dict:
-        if summary.get("steam_low") is not None:
+        value = price_amount(summary.get("steam_low"))
+        currency = normalize_price_currency(summary.get("steam_low_currency"))
+        if value is not None and currency:
             return {
-                "value": summary.get("steam_low"),
-                "currency": summary.get("steam_low_currency") or summary.get("currency") or "",
+                "value": value,
+                "currency": currency,
                 "cut": summary.get("steam_low_cut"),
                 "source": "itad_steam_store_low",
             }
-        value = summary.get("history_low")
-        if value is None:
-            value = summary.get("lowest")
-        return {
-            "value": value,
-            "currency": summary.get("history_low_currency") or summary.get("lowest_currency") or summary.get("currency") or "",
-            "cut": None,
-            "source": "itad_history" if value is not None else "none",
-        }
+        return {"value": None, "currency": "", "cut": None, "source": "none"}
 
     def _attempt_timeout(self, deadline):
         if deadline is None:
@@ -266,53 +269,55 @@ class PriceQueryService:
         if not game.itad_id:
             return {}
         cache_key = f"{game.itad_id}:{settings.region}"
-        cached = self._cache.get("itad_summary", cache_key)
-        if cached is not None:
-            return dict(cached)
-        async def request_summary():
-            return await self._plugin.ITAD_CLIENT.get_price_summary(
-                game.itad_id, settings.region, timeout=self._attempt_timeout(deadline)
-            ) or {}
-
-        summary = await self._inflight.get_or_create(
-            f"itad_summary:{game.itad_id}:{settings.region}", request_summary
-        )
-        summary = dict(summary)
-        if summary.get("current_price") is None:
-            for fallback_region in store_region_candidates(settings.region)[1:]:
-                fallback_key = f"{game.itad_id}:{fallback_region}"
-                fallback_summary = self._cache.get("itad_summary", fallback_key)
-                if fallback_summary is None:
-                    async def request_fallback(region=fallback_region):
-                        return await self._plugin.ITAD_CLIENT.get_price_summary(
-                            game.itad_id, region, timeout=self._attempt_timeout(deadline)
-                        ) or {}
-                    fallback_summary = await self._inflight.get_or_create(
-                        f"itad_summary:{game.itad_id}:{fallback_region}", request_fallback
-                    )
-                    if fallback_summary:
-                        self._cache.set("itad_summary", fallback_key, fallback_summary)
-                if fallback_summary.get("current_price") is not None:
-                    logger.info(
-                        "ITAD %s 区无价格，改用 %s 区 (game=%s)",
-                        settings.region,
-                        fallback_region,
-                        game.itad_id,
-                    )
-                    summary = dict(fallback_summary)
-                    summary["region"] = fallback_region
-                    summary["requested_region"] = settings.region
-                    summary["is_fallback"] = True
-                    summary["source"] = "itad"
-                    break
-        if summary:
-            summary = dict(summary)
-            summary.setdefault("region", settings.region)
-            summary.setdefault("requested_region", settings.region)
-            summary.setdefault("is_fallback", False)
-            summary.setdefault("source", "itad")
-            self._cache.set("itad_summary", cache_key, summary)
+        summary = self._cache.get("itad_summary", cache_key)
+        if summary is None:
+            summary = await self._resolve_raw_itad_summary(game.itad_id, settings.region, deadline)
+            if summary:
+                self._cache.set("itad_summary", cache_key, summary)
+        # 缓存不保存换汇结果；币种配置更改后也按同一份原始摘要计算。
         return summary_to_currency(summary, settings.currency)
+
+    async def _resolve_raw_itad_summary(self, game_id: str, requested: str, deadline=None) -> dict:
+        async def load_region(region):
+            # 严格按上游请求区缓存，不能把为别区找到的回退价当作本区原始价。
+            key = f"raw:{game_id}:{region}"
+            raw = self._cache.get("itad_summary", key)
+            if raw is not None:
+                return raw
+
+            async def request_summary():
+                return await self._plugin.ITAD_CLIENT.get_price_summary(
+                    game_id, region, timeout=self._attempt_timeout(deadline)
+                ) or {}
+
+            raw = await self._inflight.get_or_create(f"itad_summary:{key}", request_summary)
+            if raw:
+                self._cache.set("itad_summary", key, raw)
+            return raw
+
+        primary = summary = await load_region(requested)
+        actual = requested
+        if not self._has_current_price(primary):
+            for region in store_region_candidates(requested)[1:]:
+                fallback = await load_region(region)
+                if self._has_current_price(fallback):
+                    logger.info("ITAD %s 区无 Steam 价格，改用 %s 区 (game=%s)", requested, region, game_id)
+                    summary, actual = dict(fallback), region
+                    # Steam 换区不应覆盖本来可用的主区第三方报价和全店史低。
+                    if primary.get("cdk_amount") is not None:
+                        summary.update({field: primary.get(field) for field in ("cdk_shop", "cdk_amount", "cdk_currency", "cdk_cut")})
+                    if primary.get("history_low") is not None or primary.get("lowest") is not None:
+                        summary.update({field: primary.get(field) for field in ("history_low", "history_low_currency", "lowest", "lowest_currency", "lowest_cut")})
+                    break
+        if not summary:
+            return {}
+        return {
+            **summary,
+            "region": actual,
+            "requested_region": requested,
+            "is_fallback": actual != requested,
+            "source": "itad",
+        }
 
     async def _fetch_region_price_cached(self, appid: str, region: str, deadline=None):
         key = f"{appid}:{region}"
@@ -360,9 +365,8 @@ class PriceQueryService:
             return None
 
     async def _build_core_card(
-        self, game: ITADGame, *, include_itad: bool, deadline=None
+        self, game: ITADGame, *, settings: PriceQuerySettings, include_itad: bool, deadline=None
     ) -> PriceCard:
-        settings = self._settings()
         summary = (
             await self._fetch_itad_summary(game, settings, deadline=deadline)
             if include_itad else {}
@@ -411,6 +415,7 @@ class PriceQueryService:
             summary,
             requested_region=settings.region,
             region_prices=region_prices,
+            target_currency=settings.currency if include_itad else None,
         )
         history_low = self._select_history_low(summary)
         return PriceCard(
@@ -432,11 +437,11 @@ class PriceQueryService:
         card: PriceCard,
         game: ITADGame,
         *,
+        settings: PriceQuerySettings,
         include_itad: bool,
         include_reviews: bool,
         deadline=None,
     ):
-        settings = self._settings()
         compare_task = None
         if (
             include_itad

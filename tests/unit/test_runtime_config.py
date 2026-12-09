@@ -32,6 +32,8 @@ def test_apply_runtime_config_sets_runtime_fields():
     assert plugin.rank_push_hour == 9
     assert plugin.rank_push_minute == 15
     assert plugin.config["notify_quiet_hours"] == "0,0"
+    assert plugin.config["image_render_style"] == "glass"
+    assert plugin.config["enable_presence_image"] is True
     assert plugin.proxy is None
     client_cls.assert_called_once()
 
@@ -98,3 +100,26 @@ def test_apply_hot_update_owned_compact_non_int_rejected():
     assert ok is False
     assert "类型错误" in msg
     assert "owned_games_compact_max_pages" not in plugin.config
+
+
+def test_apply_hot_update_render_style_and_presence_switch():
+    # 老配置缺键时，靠 RENDER_STYLE_HOT_KEYS 白名单可直接热更新
+    plugin = SimpleNamespace(config={"steam_api_key": "K"})
+
+    ok, msg = apply_hot_update(plugin, "image_render_style", "  CLASSIC ")
+    assert ok is True
+    assert plugin.config["image_render_style"] == "classic"
+    assert "classic" in msg
+
+    ok, msg = apply_hot_update(plugin, "image_render_style", "neon")
+    assert ok is False
+    assert plugin.config["image_render_style"] == "classic"
+    assert "glass" in msg
+
+    ok, _ = apply_hot_update(plugin, "enable_presence_image", "false")
+    assert ok is True
+    assert plugin.config["enable_presence_image"] is False
+
+    ok, _ = apply_hot_update(plugin, "enable_presence_image", "开启")
+    assert ok is True
+    assert plugin.config["enable_presence_image"] is True

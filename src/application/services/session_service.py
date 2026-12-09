@@ -6,6 +6,7 @@ from ...domain.monitoring.game_filter import should_skip_game
 from ...domain.monitoring.session import PlayingSession, apply
 from .notification_queue import enqueue_notifications
 from ...presentation.formatters.status import format_play_duration
+from ...shared.config_policy import config_bool
 from ...shared.utils.quiet_hours import in_quiet_hours
 
 
@@ -40,6 +41,7 @@ class SessionService:
         current_game_name="未知游戏",
         status=None,
         skip_push=False,
+        round_id=None,
     ):
         key = self._key(group_id, sid)
         async with self._locks[key]:
@@ -60,6 +62,7 @@ class SessionService:
                     current_game_name=current_game_name,
                     status=status,
                     skip_push=skip_push,
+                    round_id=round_id,
                 )
             if (
                 next_session is not None
@@ -264,7 +267,7 @@ class SessionService:
         self._on_closed(event.session, skip_push=skip_push)
         self._meta().pop(self._key(event.session.group_id, event.session.sid), None)
 
-    async def _dispatch(self, event, *, player_name, current_game_name, status, skip_push):
+    async def _dispatch(self, event, *, player_name, current_game_name, status, skip_push, round_id=None):
         if event.kind == "closed":
             self._apply_closed(event, skip_push=skip_push)
             return
@@ -281,6 +284,7 @@ class SessionService:
                 game_name=current_game_name,
                 status=status,
                 skip_push=skip_push,
+                round_id=round_id,
             )
             return
         if event.kind == "fluctuation":
@@ -334,7 +338,7 @@ class SessionService:
             achievement_monitor.clear_game_achievements(session.group_id, session.sid, session.gameid)
 
         monitor_on = getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
-        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_end_notify", True):
+        if not skip_push and monitor_on and not self._skip_game(session.gameid) and config_bool(plugin.config, "enable_game_end_notify"):
             last_state = plugin.group_last_states.get(session.group_id, {}).get(session.sid) or {}
             enqueue_notifications(plugin, session.group_id, [{
                 "type": "end",
@@ -360,7 +364,7 @@ class SessionService:
                     else:
                         asyncio.create_task(result)
 
-    async def _on_started(self, session: PlayingSession, *, player_name, game_name, status, skip_push):
+    async def _on_started(self, session: PlayingSession, *, player_name, game_name, status, skip_push, round_id):
         plugin = self._plugin
         recent = plugin.group_recent_games.setdefault(session.group_id, [])
         if session.gameid not in recent:
@@ -368,7 +372,7 @@ class SessionService:
             if len(recent) > 8:
                 recent.pop(0)
         monitor_on = getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
-        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_start_notify", True):
+        if not skip_push and monitor_on and not self._skip_game(session.gameid) and config_bool(plugin.config, "enable_game_start_notify"):
             enqueue_notifications(plugin, session.group_id, [{
                 "type": "start",
                 "name": player_name or session.sid,
@@ -377,6 +381,8 @@ class SessionService:
                 "gameid": session.gameid,
                 "status": status or {},
                 "start_time": session.started_at,
+                "_event_id": ("start", session.sid, session.gameid, session.started_at),
+                "_round_id": round_id,
             }])
         if skip_push:
             return

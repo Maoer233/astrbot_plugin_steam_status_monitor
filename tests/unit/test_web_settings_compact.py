@@ -122,6 +122,19 @@ class SettingsUpdateValidationTests(unittest.IsolatedAsyncioTestCase):
         await api._api_settings_update(FakeRequest({"owned_games_notify_style": "compact"}))
         self.assertEqual(1, plugin.config.saved)
 
+    async def test_image_render_style_validation_and_presence_bool(self):
+        (_status, _body), plugin = await self._call({
+            "image_render_style": "  Classic ",
+            "enable_presence_image": False,
+        })
+        self.assertEqual("classic", plugin.config["image_render_style"])
+        self.assertIs(False, plugin.config["enable_presence_image"])
+
+        (status, body), plugin2 = await self._call({"image_render_style": "retro"})
+        self.assertEqual(400, status)
+        self.assertNotIn("image_render_style", plugin2.config)
+        self.assertIn("glass", json.dumps(body, ensure_ascii=False))
+
 
 class SettingsFrontendWiringTests(unittest.TestCase):
     """前端字段清单与服务端能力必须对齐，防止界面漏字段或提交被静默丢弃。"""
@@ -172,7 +185,18 @@ class SettingsFrontendWiringTests(unittest.TestCase):
             self.assertIn(f'"{key}"', segment, msg=f"{key} 未按整数提交")
 
     def test_select_values_are_submitted(self):
-        self.assertIn("Object.keys(SELV).forEach", self.js)
+        self.assertIn('for(const k of SO)', self.js)
+        self.assertIn('patch[k]=IK.includes(k)?Number(next):next', self.js)
+
+    def test_glass_theme_keys_are_exposed_and_localized(self):
+        self.assertIn('"image_render_style"', self.js)
+        self.assertIn('"enable_presence_image"', self.js)
+        section = self.js[self.js.index("image_render_style:["):]
+        section = section[:section.index("]") + 1]
+        self.assertIn('v:"glass"', section)
+        self.assertIn('v:"classic"', section)
+        self.assertIn("毛玻璃", section)
+        self.assertIn("经典", section)
 
 
 if __name__ == "__main__":

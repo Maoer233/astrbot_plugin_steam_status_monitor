@@ -82,13 +82,13 @@ class _NotifyPlugin(NotificationTrackingMixin):
             "notify_send_text": True,
             "notify_send_image": False,
             "notify_quiet_hours": quiet,
+            "enable_user_online_notify": True,
+            "enable_user_offline_notify": True,
         }
         self.context = _Ctx()
         self._pending_end_notifications = {}
         self.group_monitor_enabled = {}
-
-    def _get_notify_sessions(self, group_id, sid):
-        return [f"test:GroupMessage:0_{group_id}"]
+        self.notify_sessions = {"1": "test:GroupMessage:0_1"}
 
 
 class QuietNotificationGateTests(unittest.IsolatedAsyncioTestCase):

@@ -138,7 +138,8 @@ textarea.form-input { resize:vertical; min-height:80px; }
 
 /* Toggle */
 .toggle { position:relative; display:inline-block; width:42px; height:24px; flex-shrink:0; }
-.toggle input { display:none; }
+.toggle input { position:absolute; inset:0; z-index:1; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+.toggle input:focus-visible+.slider { outline:2px solid var(--accent); outline-offset:2px; }
 .toggle .slider { position:absolute; inset:0; background:var(--bg-tertiary); border-radius:12px; cursor:pointer; transition:background 0.15s; }
 .toggle .slider::after { content:""; position:absolute; width:18px; height:18px; left:3px; top:3px; background:var(--text-bright); border-radius:50%; transition:transform 0.15s; }
 .toggle input:checked+.slider { background:var(--accent); }
