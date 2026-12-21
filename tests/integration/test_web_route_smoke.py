@@ -1,6 +1,7 @@
 """WebUI GET 接口通路冒烟（只读）。
 
-用实盘 plugin_data 构造桩插件，自动枚举插件注册的全部 GET 路由，
+默认使用临时目录和合成记录，可用 STEAM_SMOKE_DATA_DIR 指定测试数据目录。
+自动枚举插件注册的全部 GET 路由，
 逐个调用 handler 并打印 route/status 表；依赖网络的路径用桩降级。
 运行：pytest tests/integration/test_web_route_smoke.py -q -s
 """
@@ -8,8 +9,10 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -19,10 +22,6 @@ if PLUGIN_DIR not in sys.path:
 import src.presentation.web.admin_api as admin_module  # noqa: E402
 from src.presentation.renderers import rank as rank_renderer  # noqa: E402
 from src.presentation.web.admin_api import WebAdminAPI  # noqa: E402
-
-DEFAULT_DATA_DIR = os.path.abspath(
-    os.path.join(PLUGIN_DIR, "..", "..", "plugin_data", "steam_status_monitor_V3")
-)
 
 
 def _load(data_dir, name, default):
@@ -89,8 +88,12 @@ def _make_plugin(data_dir):
 
 class WebRouteSmokeTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_get_routes_are_reachable(self):
-        data_dir = os.environ.get("STEAM_SMOKE_DATA_DIR", DEFAULT_DATA_DIR)
-        if not os.path.isdir(data_dir):
+        data_dir = os.environ.get("STEAM_SMOKE_DATA_DIR")
+        if not data_dir:
+            temp_dir = tempfile.TemporaryDirectory()
+            self.addCleanup(temp_dir.cleanup)
+            data_dir = temp_dir.name
+        elif not os.path.isdir(data_dir):
             self.skipTest(f"plugin_data 不存在: {data_dir}")
 
         plugin = _make_plugin(data_dir)
@@ -137,6 +140,12 @@ class WebRouteSmokeTests(unittest.IsolatedAsyncioTestCase):
         try:
             sid = next(iter(plugin.session_records), "") or "76561198000000000"
             gid = next(iter(plugin.group_steam_ids), "") or "10000"
+            if not plugin.play_records:
+                # 昨天在最近 30 天窗口内，避免凌晨 04:00 换日影响排行榜。
+                yesterday = (date.today() - timedelta(days=1)).isoformat()
+                plugin.play_records = {
+                    yesterday: {sid: {"730": {"name": "Smoke test", "minutes": 30}}}
+                }
             routes = sorted(
                 (path, handler)
                 for (method, path), handler in context.routes.items()

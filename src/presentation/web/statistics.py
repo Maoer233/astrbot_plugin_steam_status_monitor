@@ -1,6 +1,8 @@
 import math
 from datetime import datetime, timedelta
 
+from ...application.services.monitor_groups import MonitorGroups
+
 
 def round_minutes(value):
     """把分钟值规范为 2 位小数，供 Web API 输出使用。"""
@@ -27,7 +29,7 @@ def build_report_window(now, days, offset):
     return range_end - timedelta(days=days), range_end
 
 
-def _build_display_names(plugin):
+def _build_display_names(plugin, view):
     names = {}
     for info in (getattr(plugin, "_bind_data", {}) or {}).values():
         sid = str(info.get("sid", ""))
@@ -35,38 +37,36 @@ def _build_display_names(plugin):
         if sid and nickname and nickname != "*":
             names.setdefault(sid, nickname)
 
-    for states in (getattr(plugin, "group_last_states", {}) or {}).values():
-        for sid, state in list(states.items()):
-            sid = str(sid)
-            if sid not in names and state.get("name"):
-                names[sid] = state["name"]
+    for sid, state in view.states.items():
+        if state.get("name"):
+            names.setdefault(sid, state["name"])
     return names
 
 
-def build_dashboard_stats(plugin, today, last_update):
-    groups = getattr(plugin, "group_steam_ids", {}) or {}
-    push_groups = getattr(plugin, "push_groups", {}) or {}
-    all_sids = {str(sid) for sids in groups.values() for sid in list(sids)}
-    all_sids.update(str(sid) for sid in push_groups)
-    bind_data = getattr(plugin, "_bind_data", {}) or {}
-    today_records = (getattr(plugin, "play_records", {}) or {}).get(today, {})
-    display_names = _build_display_names(plugin)
+def player_groups(view):
+    groups = {}
+    for gid, members in view.members.items():
+        for sid in members:
+            groups.setdefault(str(sid), []).append(gid)
+    return groups
 
+
+def build_dashboard_stats(plugin, today, last_update):
+    view = MonitorGroups(plugin)
+    bind_data = getattr(plugin, "_bind_data", {}) or {}
+    tomorrow = (datetime.fromisoformat(today) + timedelta(days=1)).date().isoformat()
+    today_records = report_totals(report_entries(plugin, today, tomorrow))
+    display_names = _build_display_names(plugin, view)
     game_totals = {}
     player_totals = {}
-    for sid, sid_data in list(today_records.items()):
-        total = 0
-        for gid, game_info in list(sid_data.items()):
-            minutes = game_info.get("minutes", 0) if isinstance(game_info, dict) else 0
-            name = game_info.get("name", gid) if isinstance(game_info, dict) else str(gid)
+    for sid, record in today_records.items():
+        player_totals[sid] = record["minutes"]
+        for gid, game in record["games"].items():
             aggregate = game_totals.setdefault(
-                gid, {"name": name, "minutes": 0, "player_count": 0}
+                gid, {"name": game["name"], "minutes": 0, "player_count": 0}
             )
-            aggregate["minutes"] += minutes
+            aggregate["minutes"] += game["minutes"]
             aggregate["player_count"] += 1
-            total += minutes
-        if total > 0:
-            player_totals[str(sid)] = total
 
     top_games = sorted(
         list(game_totals.values()), key=lambda item: -item["minutes"]
@@ -79,29 +79,25 @@ def build_dashboard_stats(plugin, today, last_update):
         key=lambda item: -item["minutes"],
     )[:10]
 
+    memberships = player_groups(view)
     online_count = 0
     players = []
-    seen_players = set()
-    for states in (getattr(plugin, "group_last_states", {}) or {}).values():
-        for sid, state in list(states.items()):
-            sid = str(sid)
-            if sid in seen_players:
-                continue
-            seen_players.add(sid)
-            if state.get("gameid") or state.get("personastate", 0) > 0:
-                online_count += 1
-            players.append({
-                "sid": sid,
-                "name": display_names.get(sid, sid),
-                "gameid": state.get("gameid", ""),
-                "game": state.get("gameextrainfo", ""),
-                "personastate": state.get("personastate", 0),
-                "avatar_url": state.get("avatarfull") or state.get("avatar", ""),
-            })
+    for sid, state in view.states.items():
+        if state.get("gameid") or state.get("personastate", 0) > 0:
+            online_count += 1
+        players.append({
+            "sid": sid,
+            "name": display_names.get(sid, sid),
+            "group_ids": memberships.get(sid, []),
+            "gameid": state.get("gameid", ""),
+            "game": state.get("gameextrainfo", ""),
+            "personastate": state.get("personastate", 0),
+            "avatar_url": state.get("avatarfull") or state.get("avatar", ""),
+        })
 
     return {
-        "total_groups": len(groups),
-        "total_players": len(all_sids),
+        "total_groups": len(view.members),
+        "total_players": len(view.allowed_sids()),
         "total_bindings": len(bind_data),
         "today_active_players": len(today_records),
         "online_players": online_count,
@@ -113,146 +109,115 @@ def build_dashboard_stats(plugin, today, last_update):
         ],
         "players": players,
         "last_update": last_update,
+        "key_count": len(getattr(plugin, "steam_api_keys", None) or []),
     }
 
 
-def build_groups(plugin):
-    display_names = _build_display_names(plugin)
-    groups = getattr(plugin, "group_steam_ids", {}) or {}
-    push_groups = getattr(plugin, "push_groups", {}) or {}
-    last_states = getattr(plugin, "group_last_states", {}) or {}
-    result = {}
-    for group_id, direct_ids in list(groups.items()):
-        visible_ids = list(direct_ids)
-        visible_ids.extend(
-            sid
-            for sid, target_groups in push_groups.items()
-            if str(group_id) in {str(target) for target in target_groups}
-            and sid not in visible_ids
-        )
-        states = last_states.get(group_id, {})
-        result[group_id] = [
-            {
-                "sid": str(sid),
-                "name": display_names.get(str(sid), str(sid)),
-                "gameid": states.get(str(sid), {}).get("gameid", ""),
-                "game": states.get(str(sid), {}).get("gameextrainfo", ""),
-                "personastate": states.get(str(sid), {}).get("personastate", 0),
-                "is_push_group": sid not in direct_ids,
-            }
-            for sid in visible_ids
-        ]
+def build_groups(plugin, *, compact=False):
+    view = MonitorGroups(plugin)
+    display_names = _build_display_names(plugin, view)
+    result, profiles = {}, {}
+    for group_id, members in view.members.items():
+        players = []
+        for sid, pushed in members.items():
+            if sid not in profiles:
+                state = view.states.get(sid, {})
+                profiles[sid] = {
+                    "sid": sid, "name": display_names.get(sid, sid),
+                    "gameid": state.get("gameid", ""),
+                    "game": state.get("gameextrainfo", ""),
+                    "personastate": state.get("personastate", 0),
+                    "steam_name": state.get("name") or state.get("personaname") or "",
+                }
+            players.append([sid, pushed] if compact else dict(profiles[sid], is_push_group=pushed))
+        result[group_id] = players
+    if compact:
+        return {"format": "groups-v1", "groups": result, "players": profiles}
     return result
 
 
 def build_player_search_index(plugin):
-    display_names = _build_display_names(plugin)
-    groups = getattr(plugin, "group_steam_ids", {}) or {}
-    push_groups = getattr(plugin, "push_groups", {}) or {}
-    result = [
+    view = MonitorGroups(plugin)
+    display_names = _build_display_names(plugin, view)
+    return [
         {
-            "sid": str(sid),
-            "name": display_names.get(str(sid), str(sid)),
+            "sid": sid,
+            "name": display_names.get(sid, sid),
             "group_id": group_id,
-            "is_push_group": False,
+            "is_push_group": pushed,
         }
-        for group_id, steam_ids in list(groups.items())
-        for sid in list(steam_ids)
+        for group_id, members in view.members.items()
+        for sid, pushed in members.items()
     ]
-    result.extend(
-        {
-            "sid": str(sid),
-            "name": display_names.get(str(sid), str(sid)),
-            "group_id": group_id,
-            "is_push_group": True,
-        }
-        for sid, target_groups in push_groups.items()
-        for group_id in target_groups
-        if str(sid) not in {
-            str(item["sid"])
-            for item in result
-            if str(item["group_id"]) == str(group_id)
-        }
-    )
-    return result
+
+
+def report_entries(plugin, start_key, end_key, allowed_sids=None):
+    """Half-open report days. Prefer sessions per player/day, never per entire period."""
+    covered = set()
+    for raw_sid, sessions in list((getattr(plugin, "session_records", None) or {}).items()):
+        sid = str(raw_sid)
+        if allowed_sids is not None and sid not in allowed_sids:
+            continue
+        for session in list(sessions):
+            day = session.get("date") if isinstance(session, dict) else None
+            if not isinstance(day, str) or not start_key <= day < end_key:
+                continue
+            minutes = round_minutes(session.get("duration_min"))
+            if minutes <= 0:
+                continue
+            covered.add((day, sid))
+            gid = str(session.get("gameid", ""))
+            yield day, sid, gid, session.get("game_name") or gid, minutes, session
+
+    for day, records in list((getattr(plugin, "play_records", None) or {}).items()):
+        if not isinstance(day, str) or not start_key <= day < end_key:
+            continue
+        for raw_sid, games in list(records.items()):
+            sid = str(raw_sid)
+            if (allowed_sids is not None and sid not in allowed_sids) or (day, sid) in covered:
+                continue
+            for raw_gid, info in list(games.items()):
+                if not isinstance(info, dict):
+                    continue
+                minutes = round_minutes(info.get("minutes"))
+                if minutes > 0:
+                    yield day, sid, str(raw_gid), info.get("name") or str(raw_gid), minutes, {}
+
+
+def report_totals(entries):
+    totals = {}
+    for _, sid, gid, name, minutes, _session in entries:
+        player = totals.setdefault(sid, {"minutes": 0, "games": {}})
+        player["minutes"] += minutes
+        game = player["games"].setdefault(gid, {"gameid": gid, "name": name, "minutes": 0})
+        game["minutes"] += minutes
+    return totals
 
 
 def _build_heatmap_contributions(plugin, start_key, end_key, allowed_sids):
-    """按玩家和日期聚合时长，同日优先采用精确会话以避免重复计数。"""
-
-    contributions = {}
-    session_days = set()
-    session_records = getattr(plugin, "session_records", {}) or {}
-    for raw_sid, sessions in list(session_records.items()):
-        sid = str(raw_sid)
-        if sid not in allowed_sids:
-            continue
-        for session in list(sessions):
-            date_key = session.get("date", "")
-            if not start_key <= date_key <= end_key:
-                continue
-            minutes = max(0.0, round_minutes(session.get("duration_min", 0)))
-            if minutes <= 0:
-                continue
-            player_day = contributions.setdefault(date_key, {}).setdefault(
-                sid, {"minutes": 0, "games": {}}
-            )
-            player_day["minutes"] += minutes
-            game_id = str(session.get("gameid", ""))
-            game_name = session.get("game_name", game_id or "未知游戏")
-            game = player_day["games"].setdefault(
-                game_id, {"gameid": game_id, "name": game_name, "minutes": 0}
-            )
-            game["minutes"] += minutes
-            session_days.add((date_key, sid))
-
-    play_records = getattr(plugin, "play_records", {}) or {}
-    for date_key, day_records in list(play_records.items()):
-        if not start_key <= date_key <= end_key:
-            continue
-        for raw_sid, games in list(day_records.items()):
-            sid = str(raw_sid)
-            if sid not in allowed_sids or (date_key, sid) in session_days:
-                continue
-            player_day = contributions.setdefault(date_key, {}).setdefault(
-                sid, {"minutes": 0, "games": {}}
-            )
-            for raw_game_id, game_info in list(games.items()):
-                if not isinstance(game_info, dict):
-                    continue
-                minutes = max(0, int(game_info.get("minutes", 0) or 0))
-                if minutes <= 0:
-                    continue
-                game_id = str(raw_game_id)
-                game_name = game_info.get("name", game_id)
-                player_day["minutes"] += minutes
-                game = player_day["games"].setdefault(
-                    game_id, {"gameid": game_id, "name": game_name, "minutes": 0}
-                )
-                game["minutes"] += minutes
-    return contributions
+    days = {}
+    for entry in report_entries(plugin, start_key, end_key, allowed_sids):
+        days.setdefault(entry[0], []).append(entry)
+    return {day: report_totals(entries) for day, entries in days.items()}
 
 
 def build_heatmap_data(plugin, period, now, group_id=None):
-    end_date = now.replace(hour=4, minute=0, second=0, microsecond=0)
-    if end_date <= now:
-        end_date += timedelta(days=1)
-    start_date = end_date - timedelta(days=period)
+    start_date, end_date = build_report_window(now, period, 0)
     start_key = start_date.strftime("%Y-%m-%d")
     end_key = end_date.strftime("%Y-%m-%d")
 
-    groups = getattr(plugin, "group_steam_ids", {}) or {}
-    allowed_sids = _resolve_allowed_sids(plugin, group_id)
+    view = MonitorGroups(plugin)
+    allowed_sids = view.allowed_sids(group_id)
     contributions = _build_heatmap_contributions(
         plugin, start_key, end_key, allowed_sids
     )
-    display_names = _build_display_names(plugin)
+    display_names = _build_display_names(plugin, view)
     player_minutes = {}
     heatmap_daily = {}
     daily_contributors = {}
 
     day = start_date
-    while day <= end_date:
+    while day < end_date:
         date_key = day.strftime("%Y-%m-%d")
         day_players = []
         for sid, contribution in contributions.get(date_key, {}).items():
@@ -296,8 +261,8 @@ def build_heatmap_data(plugin, period, now, group_id=None):
     for player in players:
         player["total_minutes"] = round_minutes(player["total_minutes"])
     group_options = [
-        {"id": str(group), "player_count": len({str(sid) for sid in steam_ids})}
-        for group, steam_ids in groups.items()
+        {"id": group, "player_count": len(members)}
+        for group, members in view.members.items()
     ]
     return {
         "heatmap_data": heatmap_daily,
@@ -306,23 +271,6 @@ def build_heatmap_data(plugin, period, now, group_id=None):
         "groups": group_options,
         "selected_group": group_id or "",
     }
-
-
-def _resolve_allowed_sids(plugin, group_id=None):
-    """解析参与统计的 SteamID：群成员 + 该群的联动推送玩家。"""
-    groups = getattr(plugin, "group_steam_ids", {}) or {}
-    push_groups = getattr(plugin, "push_groups", {}) or {}
-    if group_id:
-        direct_ids = groups.get(group_id, [])
-        push_ids = [
-            sid
-            for sid, target_groups in push_groups.items()
-            if str(group_id) in {str(target) for target in target_groups}
-        ]
-        return {str(sid) for sid in [*direct_ids, *push_ids]}
-    return {
-        str(sid) for steam_ids in groups.values() for sid in steam_ids
-    } | {str(sid) for sid in push_groups}
 
 
 def _session_interval(session):
@@ -385,7 +333,7 @@ def build_active_profile(plugin, period, now, group_id=None, bucket_minutes=BUCK
     start_ts = datetime(start_day.year, start_day.month, start_day.day).timestamp()
     end_ts = datetime(today.year, today.month, today.day).timestamp() + 86400
 
-    allowed_sids = _resolve_allowed_sids(plugin, group_id)
+    allowed_sids = MonitorGroups(plugin).allowed_sids(group_id)
     sessions = getattr(plugin, "session_records", {}) or {}
     buckets = {}
     days_with_data = set()

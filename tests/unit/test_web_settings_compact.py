@@ -172,7 +172,11 @@ class SettingsFrontendWiringTests(unittest.TestCase):
             self.assertIn(f'"{key}"', segment, msg=f"{key} 未按整数提交")
 
     def test_select_values_are_submitted(self):
-        self.assertIn("Object.keys(SELV).forEach", self.js)
+        # Selects follow the same changed-field path as regular settings.
+        submit = self.js.split("window.saveSet=", 1)[1].split("function applyBridgeContext", 1)[0]
+        self.assertIn("for(const key of SO)", submit)
+        self.assertNotIn("if(SELV[key])continue", submit)
+        self.assertIn("patch[key]=value", submit)
 
 
 if __name__ == "__main__":

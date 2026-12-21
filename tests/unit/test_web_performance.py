@@ -88,6 +88,17 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(dashboard["top_players_today"][0]["name"], "Bound One")
         self.assertEqual(groups["group-1"][0]["name"], "Bound One")
 
+    def test_monitor_directory_keeps_steam_name_and_push_only_groups(self):
+        self.plugin.push_groups = {"sid-1": ["group-2", "group-3", "group-2"]}
+        groups = build_groups(self.plugin)
+        for gid in ("group-1", "group-2", "group-3"):
+            matches = [row for row in groups[gid] if row["sid"] == "sid-1"]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["steam_name"], "Steam One")
+            self.assertEqual(matches[0]["name"], "Bound One")
+            self.assertEqual(matches[0]["is_push_group"], gid != "group-1")
+        self.assertNotIn("group-2", self.plugin.group_steam_ids)
+
     def test_search_index_uses_bound_display_name(self):
         index = build_player_search_index(self.plugin)
         self.assertEqual(index[0]["name"], "Bound One")
