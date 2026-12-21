@@ -265,6 +265,7 @@ def test_bind_player_writes_qq_and_remark_records():
 def test_remove_player_from_primary_promotes_and_migrates_runtime_state():
     sid = "76561198000000001"
     plugin = PluginStub({"111": [sid], "222": []}, {sid: ["222", "333"]})
+    plugin.notify_sessions["222"] = "bot:GroupMessage:0_222"
     plugin.monitor_state.group_last_states = {"111": {sid: {"gameid": "1"}}}
     plugin.monitor_state.next_poll_time = {"111": {sid: 20.0}}
     service = MonitorAdminService(plugin)
@@ -349,13 +350,13 @@ def test_remove_push_route_uses_explicit_target_message():
     assert plugin.push_groups == {}
 
 
-def test_remove_group_clears_primary_routes_and_runtime_state():
+def test_remove_group_transfers_primary_before_clearing_inbound_routes_and_runtime_state():
     sid = "76561198000000001"
     other = "76561198000000002"
     plugin = PluginStub({"111": [sid], "222": [other]}, {sid: ["222"], other: ["111"]})
     plugin.running_groups = {"111", "222"}
     plugin.group_monitor_enabled = {"111": True, "222": True}
-    plugin.notify_sessions = {"111": "s1", "222": "s2"}
+    plugin.notify_sessions = {"111": "bot:GroupMessage:0_111", "222": "bot:GroupMessage:0_222"}
     plugin.monitor_state.group_last_states = {"111": {sid: {"gameid": "1"}}}
     plugin.monitor_state.next_poll_time = {"111": {sid: 1.0}}
     service = MonitorAdminService(plugin)
@@ -366,12 +367,30 @@ def test_remove_group_clears_primary_routes_and_runtime_state():
 
     result = service.remove_group("111")
     assert result.changed is True
-    assert plugin.group_steam_ids == {"222": [other]}
+    assert result.promoted == {sid: "222"}
+    assert plugin.group_steam_ids == {"222": [other, sid]}
     assert plugin.push_groups == {}
     assert "111" not in plugin.running_groups
     assert "111" not in plugin.group_monitor_enabled
     assert "111" not in plugin.notify_sessions
+    assert plugin.monitor_state.group_last_states == {"222": {sid: {"gameid": "1"}}}
+    assert plugin.monitor_state.next_poll_time == {"222": {sid: 1.0}}
+    assert plugin.group_steam_ids_saves == plugin.push_groups_saves == plugin.persistent_saves == 1
+
+
+def test_remove_group_without_successors_cleans_local_state_and_inbound_route():
+    sid, other = "76561198000000001", "76561198000000002"
+    plugin = PluginStub({"111": [sid], "222": [other]}, {other: ["111", "333"]})
+    plugin.monitor_state.group_last_states = {"111": {sid: {"gameid": "1"}}}
+    plugin.monitor_state.pending_end_notifications = {"111": [{"sid": sid}]}
+
+    result = MonitorAdminService(plugin).remove_group("111")
+
+    assert result.changed and not result.promoted
+    assert plugin.group_steam_ids == {"222": [other]}
+    assert plugin.push_groups == {other: ["333"]}
     assert plugin.monitor_state.group_last_states == {}
+    assert plugin.monitor_state.pending_end_notifications == {}
 
 
 def test_clear_all_ids_wipes_watchlists_and_runtime_state():
