@@ -6,6 +6,8 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+from ...plugin.web_fields import MASK, QQ_PRIVATE, parse_bool, resolve_private_fields
+
 DEFAULT_QQ_MENU_COMMANDS = [
     {"command": "/steam help", "description": "查看 Steam 插件指令帮助"},
     {"command": "/steam list", "description": "查看本群玩家当前状态"},
@@ -26,39 +28,46 @@ QQ_OFFICIAL_DEFAULTS: dict[str, Any] = {
     "qq_menu_commands": DEFAULT_QQ_MENU_COMMANDS,
 }
 
-_SECRET_MASK = "******"
 _APPID_RE = re.compile(r"^[0-9]{5,20}$")
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 
 def mask_secret(secret: Any) -> str:
-    value = str(secret or "")
-    if not value:
-        return ""
-    return f"{_SECRET_MASK}{value[-4:]}" if len(value) > 4 else _SECRET_MASK
+    return MASK if secret else ""
 
 
 def normalise_qq_official_settings(
     data: dict[str, Any],
     *,
     current_secret: str = "",
+    current: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """只接收面板允许修改的字段，并返回校验后的配置。"""
+    """Overlay an explicit patch; accept both the shared and QQ-specific clear controls."""
+    patch = dict(data)
+    clear = patch.get("clear_fields", [])
+    if not isinstance(clear, list):
+        raise ValueError("清空字段必须是列表")
+    clear = list(clear)
+    for flag, key in (("clear_secret", "qq_official_secret"), ("clear_callback", "qq_official_callback_url")):
+        if parse_bool(patch.pop(flag, False)):
+            clear.append(key)
+    patch["clear_fields"] = clear
+    patch = resolve_private_fields(patch, QQ_PRIVATE)
+    if patch.keys() - QQ_OFFICIAL_DEFAULTS.keys():
+        raise ValueError("请求包含不支持的 QQ 配置项")
+    data = {"qq_official_secret": current_secret, **(current or {}), **patch}
     result = dict(QQ_OFFICIAL_DEFAULTS)
-    result["qq_official_enabled"] = bool(data.get("qq_official_enabled", False))
+    result["qq_official_enabled"] = parse_bool(data.get("qq_official_enabled", False))
     result["qq_official_appid"] = str(data.get("qq_official_appid", "") or "").strip()
 
-    raw_secret = str(data.get("qq_official_secret", "") or "").strip()
-    result["qq_official_secret"] = (
-        current_secret if raw_secret.startswith(_SECRET_MASK) else raw_secret
-    )
+    result["qq_official_secret"] = str(data.get("qq_official_secret") or "").strip()
     result["qq_official_callback_url"] = str(
         data.get("qq_official_callback_url", "") or ""
     ).strip()
     result["qq_official_message_format"] = str(
         data.get("qq_official_message_format", "plain") or "plain"
     ).strip().lower()
-    result["qq_menu_enabled"] = bool(data.get("qq_menu_enabled", False))
+    result["qq_menu_enabled"] = parse_bool(data.get("qq_menu_enabled", False))
     result["qq_menu_scope"] = str(
         data.get("qq_menu_scope", "group") or "group"
     ).strip().lower()

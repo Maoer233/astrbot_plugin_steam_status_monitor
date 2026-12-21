@@ -1,8 +1,19 @@
 {
   "steam_api_key": {
-    "description": "Steam Web API Key",
+    "description": "Steam Web API Key（多个用逗号分隔，状态轮询自动轮换）",
     "type": "string",
     "hint": "必填项-请在 https://steamcommunity.com/dev/apikey 获取 "
+  },
+  "steam_group_mapping": {
+    "description": "批量添加监控（增量导入，删除请到群聊管理）",
+    "type": "list",
+    "hint": "每行 SteamID64|群号 或 SteamID64|平台:GroupMessage:会话ID。修改此配置后重载导入；也可在群聊管理 → 高级导入中提交并立即尝试导入。删行不会停止监控。",
+    "default": []
+  },
+  "enable_failure_blacklist": {
+    "description": "成就获取连续失败时自动加入黑名单（不影响明确无成就的游戏）",
+    "type": "bool",
+    "default": true
   },
   "sgdb_api_key": {
     "description": "SteamGridDB API Key",
@@ -42,26 +53,32 @@
     "options": ["NONE", "UA", "US", "JP", "KR", "RU", "CN", "TR", "HK", "TW"],
     "default": "NONE"
   },
+  "poll_alert_session": {
+    "description": "连续轮询失败提醒（管理员私聊）",
+    "type": "string",
+    "default": "",
+    "hint": "留空仅记录日志。填写 平台实例ID:FriendMessage:管理员ID，收件人须是该会话的宿主管理员。定时轮询和已执行的手动刷新合计连续 3 轮失败或部分失败时只提醒一次，完整成功后重置。"
+  },
   "fixed_poll_interval": {
-    "description": "固定轮询间隔（秒）-修改后重启AstrBot生效",
+    "description": "固定轮询间隔（秒）",
     "type": "int",
-    "hint": "为0时使用智能轮询，大于0时所有玩家统一固定间隔轮询（如600秒）",
+    "hint": "为0时使用智能轮询，大于0时所有玩家统一固定间隔轮询（如600秒）。在插件页面保存间隔后，下次分钟检查时重新排程。",
     "default": 0
   },
   "smart_poll_intervals": {
-    "description": "智能轮询各状态间隔（分钟）-修改后重启AstrBot生效",
+    "description": "智能轮询各状态间隔（分钟）",
     "type": "string",
     "hint": "用逗号分隔，依次为[游戏中,12分钟内,3小时内,24小时内,48小时内,超过48小时]，如 1,3,5,10,20,30",
     "default": "1,3,5,10,20,30"
   },
   "retry_times": {
-    "description": "Steam API请求重试次数 -修改后重启AstrBot生效",
+    "description": "Steam API 请求尝试次数上限",
     "type": "int",
-    "hint": "每次请求失败后最多重试几次 ",
+    "hint": "状态查询按单人或每批计算，包含首次请求；轮换 Key 不增加次数。可在插件页面的“连接测试”查看各 Key 的冷却和请求统计。",
     "default": 3
   },
   "max_group_size": {
-    "description": "单群最大监控人数 -修改后重启AstrBot生效",
+    "description": "单群最大监控人数",
     "type": "int",
     "hint": "单个群聊最多监控的Steam账号数量，建议≤100，过大易触发Steam限流",
     "default": 20
@@ -69,7 +86,7 @@
   "detailed_poll_log": {
     "description": "详细轮询日志开关",
     "type": "bool",
-    "hint": "控制台输出完整轮询日志（修改后重启AstrBot生效）",
+    "hint": "控制台输出完整轮询日志",
     "default": true
   },
   "enable_achievement_poll": {
@@ -87,19 +104,19 @@
   "enable_game_start_notify": {
     "description": "游戏开始通知开关",
     "type": "bool",
-    "hint": "关闭后仅在后台跟踪时长，不发送开始游戏通知（修改后重启AstrBot生效）",
+    "hint": "游戏开始播报的全局默认值。接收群和玩家可在群聊管理中单独设置，不影响时长记录（修改后重启 AstrBot 生效）。",
     "default": true
   },
   "enable_game_end_notify": {
     "description": "游戏结束通知开关",
     "type": "bool",
-    "hint": "开启后玩家退出游戏会推送结束通知（含游玩时长），关闭则只推送开始游戏（修改后重启AstrBot生效）",
+    "hint": "游戏结束播报的全局默认值。接收群和玩家可在群聊管理中单独设置，不影响游戏结算（修改后重启 AstrBot 生效）。",
     "default": true
   },
   "enable_network_fluctuation_notify": {
     "description": "网络波动通知开关",
     "type": "bool",
-    "hint": "开启后当检测到网络波动时发送纯文本提醒，关闭则不发送（修改后重启AstrBot生效）",
+    "hint": "网络波动纯文本提醒的全局默认值。接收群和玩家可在群聊管理中单独设置（修改后重启 AstrBot 生效）。",
     "default": true
   },
   "enable_user_online_notify": {
@@ -129,7 +146,7 @@
   "notify_quiet_hours": {
     "description": "静默时段（免打扰）",
     "type": "string",
-    "hint": "格式「起始小时,结束小时」，整点 0-23：0,8 = 00:00–07:59 不播报；23,8 = 23:00–次日 07:59 不播报；0,0 或两值相同 = 关闭（默认）。只跳过播报，轮询与在线时长统计照常；命中时通知直接丢弃，静默结束后不会补发；非法值按关闭处理。手动 /steam rank_on test 不受影响。时间基准为服务器本地时间；WebUI 设置页保存后即时生效",
+    "hint": "全局默认值，按服务器本地整点填写「起始小时,结束小时」（0–23）。23,8 表示 23:00 至次日 08:00 前静默；0,0、起止相同或全局值无效时关闭。可在群聊管理中按接收群和玩家覆盖，玩家优先；自动榜单仅看群和全局。静默不补发，不影响轮询、统计和手动 /steam rank_on test。WebUI 设置页保存后即时生效。",
     "default": "0,0"
   },
   "enable_proxy": {
@@ -293,22 +310,27 @@
     "hint": "逗号分隔 gameid，如 4315770,431960",
     "default": ""
   },
-  "rank_push_hour": {
-    "description": "每日排行榜推送时间-小时（24小时制）-修改后重启AstrBot生效",
+  "daily_monitor_backups": {
+    "description": "每日自动监控关系快照保留份数（0 关闭，1–30；不清理手动及恢复保护备份）",
     "type": "int",
-    "hint": "每日自动推送排行榜的小时数，默认8（即8:30推送）",
+    "default": 0
+  },
+  "rank_push_hour": {
+    "description": "每日排行榜推送时间-小时（24小时制）",
+    "type": "int",
+    "hint": "取值为 0–23 的整数，默认 8。通过插件页面或 /steam set 保存后立即生效。",
     "default": 8
   },
   "rank_push_minute": {
-    "description": "每日排行榜推送时间-分钟 -修改后重启AstrBot生效",
+    "description": "每日排行榜推送时间-分钟",
     "type": "int",
-    "hint": "每日自动推送排行榜的分钟数，默认30（即8:30推送）",
+    "hint": "取值为 0–59 的整数，默认 30。通过插件页面或 /steam set 保存后立即生效。",
     "default": 30
   },
   "enable_owned_games_notify": {
     "description": "游戏库新入库播报开关",
     "type": "bool",
-    "hint": "开启后检测到被监控玩家游戏库新增游戏时推送卡片；首次同步只建立基线不播报；也可用 /steam set enable_owned_games_notify true 即时切换",
+    "hint": "新入库播报的全局默认值，接收群和玩家可单独设置。首次同步只建立基线不播报；也可用 /steam set enable_owned_games_notify true 即时开启全局默认播报。",
     "default": false
   },
   "owned_games_poll_interval": {
