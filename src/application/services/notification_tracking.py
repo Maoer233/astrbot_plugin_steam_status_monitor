@@ -6,10 +6,13 @@ import time
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain, Image
 
-from .notification_queue import enqueue_notifications, trim_notifications, TTL_SECONDS
+from .notification_queue import (
+    QUEUE_KINDS, TTL_SECONDS, enqueue_notifications, target_allows, trim_notifications,
+)
+from ...plugin.web_fields import presence_options, renderer_options
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import is_sendable_group_session
+from ...shared.utils.notify_session import delivery_block_reason, send_group_message
 from ...shared.utils.quiet_hours import in_quiet_hours
 from ...presentation.formatters.status import format_play_duration
 from ...presentation.renderers.game_start import render_game_start
@@ -33,53 +36,40 @@ class NotificationTrackingMixin:
         return 4
 
     def _get_notify_sessions(self, group_id, sid):
-        sessions = []
-        normalized_group_id = str(group_id)
-        normalized_sid = str(sid)
-        notify_sessions = {
-            str(key): value
-            for key, value in (getattr(self, "notify_sessions", {}) or {}).items()
-        }
+        def lookup(table, key):
+            # Legacy in-memory tables may still contain integer keys.
+            text = str(key)
+            if text in table:
+                return table[text]
+            if text.isascii() and text.isdigit() and len(text) <= 20 and not text.startswith("0"):
+                return table.get(int(text))
+            return None
+
+        bindings = getattr(self, "notify_sessions", {}) or {}
         enabled = getattr(self, "group_monitor_enabled", {}) or {}
-
-        def _group_enabled(gid):
-            return enabled.get(str(gid), True)
-
-        primary_session = notify_sessions.get(normalized_group_id)
-        if primary_session and _group_enabled(normalized_group_id):
-            sessions.append(primary_session)
-        monitored_groups = {
-            str(gid)
-            for gid, steam_ids in getattr(self, "group_steam_ids", {}).items()
-            if normalized_sid in {str(value) for value in steam_ids}
-        }
-        push_targets = (getattr(self, "push_groups", {}) or {}).get(normalized_sid)
-        if push_targets is None:
-            push_targets = next(
-                (
-                    targets
-                    for raw_sid, targets in (getattr(self, "push_groups", {}) or {}).items()
-                    if str(raw_sid) == normalized_sid
-                ),
-                [],
-            )
-        for push_gid in push_targets:
-            normalized_push_gid = str(push_gid)
-            push_session = notify_sessions.get(normalized_push_gid)
-            if push_session and push_session not in sessions and _group_enabled(normalized_push_gid):
-                sessions.append(push_session)
-        return [
-            session
-            for session in sessions
-            if is_sendable_group_session(session)
-        ]
+        routes = lookup(getattr(self, "push_groups", {}) or {}, sid) or ()
+        result = {}
+        for target in (group_id, *routes):
+            gid = str(target)
+            session = lookup(bindings, gid)
+            if session and enabled.get(gid, True) and not delivery_block_reason(self, session, gid):
+                result[session] = None
+        return list(result)
 
     async def _render_notification_image(self, noti):
         try:
             if noti["type"] in ("online", "offline"):
-                # 上线/下线为纯文本推送，不渲染图片
-                return None
-            if noti["type"] == "owned_batch":
+                if not presence_options(getattr(self, "config", {}))[1]:
+                    return None
+                from ...presentation.renderers.presence import render_presence
+                img_bytes = await render_presence(
+                    self.data_dir, noti["sid"], noti.get("name") or noti["sid"],
+                    noti.get("avatar_url"), noti["type"], online_minutes=noti.get("online_minutes"),
+                    event_time=noti.get("event_time"), proxy=getattr(self, "proxy", None),
+                    version=getattr(self, "_plugin_version", None),
+                    font_path=resolve_font_path("NotoSansHans-Regular.otf"),
+                )
+            elif noti["type"] == "owned_batch":
                 # 简洁模式：本轮新增合并成清单图；不取卡片详情，封面命中缓存即零网络
                 img_bytes = await render_owned_games_batch(
                     self.data_dir, noti["sid"], noti["name"], noti.get("avatar_url"),
@@ -95,6 +85,7 @@ class NotificationTrackingMixin:
                     steam_api_base=self.STEAM_API_BASE, proxy=self.proxy,
                     version=self._plugin_version,
                     cover_concurrency=self._compact_cover_concurrency(),
+                    **renderer_options(self),
                 )
             elif noti["type"] == "owned":
                 if not noti.get("render", True):
@@ -109,6 +100,7 @@ class NotificationTrackingMixin:
                     sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
                     steam_api_base=self.STEAM_API_BASE, proxy=self.proxy,
                     version=self._plugin_version,
+                    **renderer_options(self),
                 )
             elif noti["type"] == "start":
                 status = noti.get("status", {})
@@ -124,6 +116,7 @@ class NotificationTrackingMixin:
                     online_count=await self.get_game_online_count(noti["gameid"]),
                     appid=noti.get("gameid"), proxy=self.proxy,
                     version=self._plugin_version, sgdb_api_base=self.SGDB_API_BASE,
+                    **renderer_options(self),
                 )
             else:
                 end_time_str = datetime.fromtimestamp(noti["quit_time"]).strftime("%Y-%m-%d %H:%M")
@@ -138,6 +131,7 @@ class NotificationTrackingMixin:
                     sgdb_game_name=en_game_name, appid=noti.get("gameid"),
                     proxy=self.proxy, api_key=self.API_KEY,
                     sgdb_api_base=self.SGDB_API_BASE, steam_store_base=self.STEAM_STORE_BASE,
+                    **renderer_options(self),
                 )
             with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
                 tmp.write(img_bytes)
@@ -210,19 +204,29 @@ class NotificationTrackingMixin:
     async def _send_merged_notification(self, group_id, notifications):
         if not notifications:
             return []
-        if in_quiet_hours(getattr(self, "config", {}) or {}):
-            # 静默时段：只跳过播报，不打断轮询/记账；返回空失败列表等于「已消费」，
-            # pending 队列（含 owned_games 持久化队列）不会在静默结束后补发。
-            logger.info(
-                "静默时段跳过播报 (group_id=%s, 共 %s 条)", group_id, len(notifications)
-            )
+        global_quiet = in_quiet_hours(getattr(self, "config", {}) or {})
+        if global_quiet and not getattr(self, "notification_overrides", None):
             return []
+        def permitted(notification, session, now):
+            # Both initial selection and last-mile recheck use recipient policy.
+            scoped = notification["type"] in QUEUE_KINDS or (
+                notification["type"] in ("owned", "owned_batch")
+                and (getattr(self, "notification_overrides", None)
+                     or "enable_owned_games_notify" in self.config)
+            )
+            if scoped:
+                return target_allows(self, session, notification, now)
+            return not in_quiet_hours(self.config)
+
+        local_time = datetime.now()
         session_notifications = {}
         for notification in notifications:
             targets = self._get_notify_sessions(group_id, notification["sid"])
             if "_target_session" in notification:
                 targets = [session for session in targets if session == notification["_target_session"]]
             for session in targets:
+                if not permitted(notification, session, local_time):
+                    continue
                 if not self._should_send_notification(notification, session):
                     continue
                 session_notifications.setdefault(session, []).append(notification)
@@ -248,6 +252,17 @@ class NotificationTrackingMixin:
                     key = id(notification)
                     if key not in images:
                         images[key] = await self._render_notification_image(notification)
+            # Finish all rendering first. No await between rechecking each item
+            # and handing this batch to the adapter; never add new recipients.
+            now = datetime.now()
+            for notification in matched_notifications:
+                sid = notification["sid"]
+                if ((hasattr(self, "monitor_admin") and sid not in self.group_steam_ids.get(group_id, ()))
+                        or session not in self._get_notify_sessions(group_id, sid)
+                        or not permitted(notification, session, now)):
+                    self._finish_notification(notification, session, success=False)
+                    continue
+                key = id(notification)
                 before = len(msg_chain)
                 if notification["type"] == "start":
                     line = f"🟢【{notification['name']}】开始游玩 {notification['game']}\n"
@@ -282,7 +297,11 @@ class NotificationTrackingMixin:
                     line = f"🌑【{notification['name']}】已离线{suffix}\n"
                 else:
                     line = f"👋 {notification['name']} 不玩 {notification['game']}，游玩时间 {notification['duration_str']}\n"
-                if self.config.get("notify_send_text", True):
+                text_enabled, image_enabled = (
+                    presence_options(self.config) if notification["type"] in ("online", "offline")
+                    else (self.config.get("notify_send_text", True), send_image)
+                )
+                if text_enabled:
                     msg_chain.append(Plain(line))
                 img_path = images.get(id(notification))
                 if img_path:
@@ -290,8 +309,7 @@ class NotificationTrackingMixin:
                 if len(msg_chain) > before:
                     included.append(notification)
                 elif (
-                    send_image
-                    and notification["type"] not in ("online", "offline")
+                    image_enabled
                     and not self._is_intentionally_unrendered(notification)
                 ):
                     retry.append(notification)
@@ -300,7 +318,11 @@ class NotificationTrackingMixin:
             if not msg_chain:
                 return retry
             try:
-                await self.context.send_message(session, MessageChain(msg_chain))
+                result = await send_group_message(self, session, MessageChain(msg_chain))
+                if result is False:
+                    for notification in included:
+                        self._finish_notification(notification, session, success=False)
+                    return included + retry
             except Exception:
                 for notification in matched_notifications:
                     self._finish_notification(notification, session, success=False)

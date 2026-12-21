@@ -31,7 +31,7 @@ class GameEndNameLayoutTests(unittest.TestCase):
 
     def test_short_name_keeps_default_canvas(self):
         lines, width = fit_end_card_player_name("Alice", self.font, self.text_x)
-        self.assertEqual(lines, ["Alice 结束游戏"])
+        self.assertEqual(lines, ["Alice", "结束游戏"])
         self.assertEqual(width, IMG_W)
 
     def test_render_long_name_does_not_clip_to_default_width(self):

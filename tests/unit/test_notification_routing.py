@@ -2,7 +2,7 @@ import ast
 import unittest
 from pathlib import Path
 
-from src.shared.utils.notify_session import is_sendable_group_session
+from src.shared.utils.notify_session import delivery_block_reason
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +24,7 @@ def load_get_notify_sessions():
         if isinstance(node, ast.FunctionDef) and node.name == "_get_notify_sessions"
     )
     module = ast.Module(body=[method], type_ignores=[])
-    namespace = {"is_sendable_group_session": is_sendable_group_session}
+    namespace = {"delivery_block_reason": delivery_block_reason}
     exec(compile(ast.fix_missing_locations(module), str(IMPLEMENTATION_PATH), "exec"), namespace)
     return namespace["_get_notify_sessions"]
 

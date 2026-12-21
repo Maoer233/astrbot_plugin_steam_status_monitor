@@ -4,13 +4,17 @@ import ast
 import asyncio
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from src.application.services.notification_queue import enqueue_notifications, trim_notifications
+from src.application.services.notification_queue import (
+    QUEUE_KINDS, enqueue_notifications, target_allows, trim_notifications,
+)
 from src.domain.monitoring.presence import presence_transition
 from src.presentation.formatters.status import format_play_duration
-from src.shared.utils.notify_session import is_sendable_group_session
+from src.plugin.web_fields import presence_options
+from src.shared.utils.notify_session import delivery_block_reason, send_group_message
 from src.shared.utils.quiet_hours import in_quiet_hours
 from tests.unit.test_status_change_quit import FakePlugin
 
@@ -60,12 +64,17 @@ def _load_notification_methods(names):
     module = ast.Module(body=methods, type_ignores=[])
     namespace = {
         "asyncio": asyncio,
+        "datetime": datetime,
+        "QUEUE_KINDS": QUEUE_KINDS,
+        "target_allows": target_allows,
         "time": time,
         "logger": _StubLogger(),
         "Plain": _Plain,
         "Image": _Image,
         "MessageChain": _MessageChain,
-        "is_sendable_group_session": is_sendable_group_session,
+        "delivery_block_reason": delivery_block_reason,
+        "send_group_message": send_group_message,
+        "presence_options": presence_options,
         "format_play_duration": format_play_duration,
         "in_quiet_hours": in_quiet_hours,
         "enqueue_notifications": enqueue_notifications,
@@ -98,7 +107,7 @@ def _build_send_plugin():
     plugin_type = type("SendFakePlugin", (), {name: methods[name] for name in SEND_METHODS})
     plugin = plugin_type()
     plugin.config = {"notify_send_text": True, "notify_send_image": False}
-    plugin.notify_sessions = {"g1": "test:GroupMessage:123"}
+    plugin.notify_sessions = {"123": "test:GroupMessage:123"}
     plugin.push_groups = {}
     plugin.group_monitor_enabled = {}
     plugin.sent = []
@@ -410,11 +419,11 @@ class PresenceNotifyTests(unittest.IsolatedAsyncioTestCase):
 
 class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.plugin = _build_send_plugin()
+        self.plugin = _enable_presence(_build_send_plugin())
 
     async def test_presence_lines_sent_as_merged_text(self):
         failed = await self.plugin._send_merged_notification(
-            "g1",
+            "123",
             [
                 {"type": "online", "sid": "s1", "name": "小明", "event_time": 1000, "online_minutes": None},
                 {"type": "offline", "sid": "s2", "name": "小红", "event_time": 1000, "online_minutes": 133.0},
@@ -431,7 +440,7 @@ class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_offline_without_duration_has_no_suffix(self):
         failed = await self.plugin._send_merged_notification(
-            "g1",
+            "123",
             [{"type": "offline", "sid": "s3", "name": "小刚", "event_time": 1000, "online_minutes": None}],
         )
         self.assertEqual([], failed)
@@ -446,7 +455,7 @@ class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
     async def test_text_disabled_drops_presence_without_retry(self):
         self.plugin.config.update({"notify_send_text": False, "notify_send_image": True})
         failed = await self.plugin._send_merged_notification(
-            "g1",
+            "123",
             [{"type": "online", "sid": "s1", "name": "小明", "event_time": 1000, "online_minutes": None}],
         )
         self.assertEqual([], failed)

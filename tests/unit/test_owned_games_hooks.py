@@ -123,6 +123,7 @@ class OwnedGamesCleanupHookTests(unittest.TestCase):
 
     def test_promotion_keeps_snapshot(self):
         plugin = _PluginStub({"111": ["s1"]}, {"s1": ["222"]})
+        plugin.notify_sessions["222"] = "bot:GroupMessage:0_222"
         service = MonitorAdminService(plugin)
 
         result = service.remove_player("111", "s1")

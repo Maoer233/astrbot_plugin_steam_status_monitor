@@ -76,8 +76,8 @@ async def game(plugin, event, appid: str):
             image_path = tmp.name
         yield event.image_result(image_path)
     except Exception as exc:
-        logger.exception("渲染 Steam 游戏详情卡片失败: %s", exc)
-        yield event.plain_result(f"游戏详情获取成功，但卡片生成失败：{exc}")
+        logger.error("渲染 Steam 游戏详情卡片失败: %s", type(exc).__name__)
+        yield event.plain_result(f"游戏详情获取成功，但卡片生成失败（{type(exc).__name__}），请检查字体资源和网络连接。")
 
 
 async def handle_selection(plugin, event):

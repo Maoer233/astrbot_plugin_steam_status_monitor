@@ -4,7 +4,6 @@ import re
 import shutil
 import tempfile
 import time
-import traceback
 from datetime import datetime
 
 from PIL import Image as PILImage
@@ -68,17 +67,8 @@ HELP_TEXT = (
 
 
 async def config(plugin, event):
-    lines = []
-    hidden_keys = {"steam_api_key", "sgdb_api_key"}
-    for key, value in plugin.config.items():
-        if key in hidden_keys:
-            lines.append(f"{key}: ****** (已隐藏)")
-        else:
-            lines.append(f"{key}: {value}")
-    if hasattr(plugin, "smart_poll_intervals"):
-        intervals = plugin.smart_poll_intervals
-        lines.append(f"智能轮询间隔（分钟）: {intervals}（依次为[游戏中, 12分钟内, 12分钟~3小时, 3小时~24小时, 24~48小时, 超过48小时]）")
-    yield event.plain_result("当前配置：\n" + "\n".join(lines))
+    from ...plugin.web_fields import public_summary
+    yield event.plain_result(public_summary(plugin.config))
 
 
 async def set_config(plugin, event, key: str, value: str):
@@ -326,7 +316,7 @@ async def test_achievement_render(plugin, event, steamid: str, gameid: int, coun
             tmp_path = tmp.name
         yield event.image_result(tmp_path)
     except Exception as exc:
-        logger.error(f"成就图片渲染失败: {exc}\n{traceback.format_exc()}")
+        logger.error(f"成就图片渲染失败: {type(exc).__name__}")
         msg = plugin.achievement_monitor.render_achievement_message(
             details, unlocked, player_name=player_name
         )
@@ -372,8 +362,8 @@ async def test_game_start_render(plugin, event, steamid: str, gameid: int):
         else:
             yield event.plain_result("渲染失败，未获取到图片数据。")
     except Exception as exc:
-        logger.error(f"测试开始游戏图片渲染失败: {exc}\n{traceback.format_exc()}")
-        yield event.plain_result(f"渲染异常: {exc}")
+        logger.error(f"测试开始游戏图片渲染失败: {type(exc).__name__}")
+        yield event.plain_result(f"渲染异常（{type(exc).__name__}），请检查字体资源和网络连接。")
 
 
 async def test_game_end_render(
@@ -433,8 +423,8 @@ async def test_game_end_render(
         yield event.plain_result(msg)
         yield event.image_result(tmp_path)
     except Exception as exc:
-        logger.error(f"测试游戏结束图片渲染失败: {exc}\n{traceback.format_exc()}")
-        yield event.plain_result(f"渲染异常: {exc}")
+        logger.error(f"测试游戏结束图片渲染失败: {type(exc).__name__}")
+        yield event.plain_result(f"渲染异常（{type(exc).__name__}），请检查字体资源和网络连接。")
 
 
 async def test_owned_render(plugin, event, steamid: str, appid: int, mode: str = ""):
@@ -468,8 +458,8 @@ async def test_owned_render(plugin, event, steamid: str, appid: int, mode: str =
             tmp_path = tmp.name
         yield event.image_result(tmp_path)
     except Exception as exc:
-        logger.error(f"测试新入库卡片渲染失败: {exc}\n{traceback.format_exc()}")
-        yield event.plain_result(f"渲染异常: {exc}")
+        logger.error(f"测试新入库卡片渲染失败: {type(exc).__name__}")
+        yield event.plain_result(f"渲染异常（{type(exc).__name__}），请检查字体资源和网络连接。")
 
 
 async def fonts(plugin, event, param: str = ""):
@@ -525,4 +515,4 @@ async def clear_cache(plugin, event):
         msg = "已清除以下缓存目录：\n" + "\n".join(cleared) if cleared else "未找到任何缓存目录，无需清理。"
         yield event.plain_result(msg)
     except Exception as exc:
-        yield event.plain_result(f"清除缓存失败: {exc}")
+        yield event.plain_result(f"清除缓存失败（{type(exc).__name__}），请检查缓存目录权限。")

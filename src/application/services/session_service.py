@@ -1,10 +1,12 @@
 import asyncio
+import time
 from collections import defaultdict
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from ...domain.monitoring.game_filter import should_skip_game
 from ...domain.monitoring.session import PlayingSession, apply
-from .notification_queue import enqueue_notifications
+from .notification_queue import enqueue_notifications, has_enabled_recipient, target_allows
 from ...presentation.formatters.status import format_play_duration
 from ...shared.utils.quiet_hours import in_quiet_hours
 
@@ -18,6 +20,10 @@ class SessionService:
     def __init__(self, plugin):
         self._plugin = plugin
         self._locks: Dict[SessionKey, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    def is_busy(self, group_id, sid):
+        lock = self._locks.get(self._key(group_id, sid))
+        return bool(lock and lock.locked())
 
     def get(self, group_id, sid) -> Optional[PlayingSession]:
         return self._sessions().get(self._key(group_id, sid))
@@ -43,6 +49,8 @@ class SessionService:
     ):
         key = self._key(group_id, sid)
         async with self._locks[key]:
+            if hasattr(self._plugin, "monitor_admin") and sid not in self._plugin.group_steam_ids.get(group_id, ()):
+                return None, []
             current = self._sessions().get(key)
             snapshot = {"steamid": str(sid), "group_id": str(group_id), "gameid": observed_gameid}
             next_session, events = apply(
@@ -124,12 +132,9 @@ class SessionService:
             for sid, games in (pending_sids or {}).items():
                 if self.get(group_id, sid) is not None:
                     continue
-                info = None
-                if isinstance(games, dict):
-                    for gameid, payload in games.items():
-                        if payload and not payload.get("notified"):
-                            info = (gameid, payload)
-                            break
+                if not isinstance(games, dict) or not all(isinstance(v, dict) for v in games.values()):
+                    raise ValueError("旧版待退出会话格式异常")
+                info = next(((k, v) for k, v in games.items() if v and not v.get("notified")), None)
                 if not info:
                     continue
                 gameid, payload = info
@@ -143,6 +148,8 @@ class SessionService:
                 if not started_at:
                     continue
                 quit_time = int(payload.get("quit_time") or started_at)
+                if quit_time < started_at:
+                    raise ValueError("退出时间早于开始时间")
                 session = PlayingSession(
                     sid=str(sid),
                     gameid=str(gameid),
@@ -160,6 +167,8 @@ class SessionService:
                 }
         for group_id, sid_times in start_all.items():
             for sid, games in (sid_times or {}).items():
+                if type(games) not in (dict, int, str, float):
+                    raise ValueError("旧版游戏时间格式异常")
                 if self.get(group_id, sid) is not None:
                     continue
                 last = (last_all.get(group_id) or {}).get(sid) or {}
@@ -207,13 +216,14 @@ class SessionService:
         return payload
 
     def load(self, payload: Optional[Dict[str, Any]]):
-        self._sessions().clear()
-        self._meta().clear()
-        if not payload:
-            return
-        for group_id, sids in payload.items():
-            for sid, item in (sids or {}).items():
-                state = item.get("state") or "playing"
+        restored, meta = {}, {}
+        for group_id, sids in (payload or {}).items():
+            if not isinstance(sids, dict):
+                raise ValueError("群会话格式异常")
+            for sid, item in sids.items():
+                if not isinstance(item, dict):
+                    raise ValueError("游戏会话格式异常")
+                state = item.get("state", "playing")
                 if state == "closed":
                     continue
                 session = PlayingSession(
@@ -226,14 +236,28 @@ class SessionService:
                     exited_at=item.get("exited_at"),
                     closed_at=item.get("closed_at"),
                 )
-                if not session.gameid or not session.started_at:
-                    continue
-                self._store(group_id, sid, session)
-                self._meta()[self._key(group_id, sid)] = {
+                if (type(item.get("gameid")) not in (str, int)
+                        or type(item.get("started_at")) not in (str, int)
+                        or any(item.get(field) is not None and not isinstance(item[field], str)
+                               for field in ("player_name", "game_name", "avatar_url"))
+                        or not session.gameid.strip() or session.gameid == "0" or session.started_at <= 0
+                        or session.group_id != group_id or session.sid != sid
+                        or state not in ("playing", "confirming_exit")
+                        or (state == "confirming_exit" and type(session.exit_deadline) is not int)
+                        or any(value is not None and type(value) is not int
+                               for value in (session.exit_deadline, session.exited_at, session.closed_at))):
+                    raise ValueError("游戏会话缺少有效字段")
+                restored[self._key(group_id, sid)] = session
+                meta[self._key(group_id, sid)] = {
                     "player_name": item.get("player_name") or str(sid),
                     "game_name": item.get("game_name") or "未知游戏",
                     "avatar_url": item.get("avatar_url"),
                 }
+
+        self._sessions().clear()
+        self._sessions().update(restored)
+        self._meta().clear()
+        self._meta().update(meta)
 
     def _sessions(self) -> Dict[SessionKey, PlayingSession]:
         sessions = getattr(self._plugin, "playing_sessions", None)
@@ -334,7 +358,8 @@ class SessionService:
             achievement_monitor.clear_game_achievements(session.group_id, session.sid, session.gameid)
 
         monitor_on = getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
-        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_end_notify", True):
+        if (not skip_push and monitor_on and not self._skip_game(session.gameid)
+                and has_enabled_recipient(plugin, session.group_id, session.sid, "end")):
             last_state = plugin.group_last_states.get(session.group_id, {}).get(session.sid) or {}
             enqueue_notifications(plugin, session.group_id, [{
                 "type": "end",
@@ -360,6 +385,16 @@ class SessionService:
                     else:
                         asyncio.create_task(result)
 
+    def _duplicate_start(self, session):
+        now = time.monotonic()
+        recent = getattr(self, "_recent_starts", {})
+        key = (session.group_id, session.sid, session.gameid)
+        if key in recent and now - recent[key] < 10:
+            return True
+        self._recent_starts = {k: t for k, t in recent.items() if now - t < 10}
+        self._recent_starts[key] = now
+        return False
+
     async def _on_started(self, session: PlayingSession, *, player_name, game_name, status, skip_push):
         plugin = self._plugin
         recent = plugin.group_recent_games.setdefault(session.group_id, [])
@@ -368,7 +403,9 @@ class SessionService:
             if len(recent) > 8:
                 recent.pop(0)
         monitor_on = getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
-        if not skip_push and monitor_on and not self._skip_game(session.gameid) and plugin.config.get("enable_game_start_notify", True):
+        if (not skip_push and monitor_on and not self._skip_game(session.gameid)
+                and has_enabled_recipient(plugin, session.group_id, session.sid, "start")
+                and not self._duplicate_start(session)):
             enqueue_notifications(plugin, session.group_id, [{
                 "type": "start",
                 "name": player_name or session.sid,
@@ -378,9 +415,6 @@ class SessionService:
                 "status": status or {},
                 "start_time": session.started_at,
             }])
-        if skip_push:
-            return
-        await self._ensure_achievement_poll(session, player_name=player_name, game_name=game_name)
 
     async def _ensure_achievement_poll(self, session: PlayingSession, *, player_name, game_name):
         plugin = self._plugin
@@ -398,6 +432,12 @@ class SessionService:
             plugin.API_KEY, session.group_id, session.sid, session.gameid,
             game_name=game_name,
         )
+        if (self.get(session.group_id, session.sid) is not session or getattr(plugin, "_poll_stopping", False)
+                or not getattr(plugin, "group_monitor_enabled", {}).get(session.group_id, True)
+                or (hasattr(plugin, "monitor_admin") and (
+                    session.group_id not in plugin.running_groups
+                    or session.sid not in plugin.group_steam_ids.get(session.group_id, ())))):
+            return
         plugin.achievement_snapshots[key] = list(achievements or [])
         try:
             asyncio.get_running_loop()
@@ -411,15 +451,22 @@ class SessionService:
 
     def _on_resumed(self, session: PlayingSession, *, player_name, skip_push):
         plugin = self._plugin
-        if skip_push or not plugin.config.get("enable_network_fluctuation_notify", True):
+        if skip_push or self._skip_game(session.gameid):
             return
-        if in_quiet_hours(getattr(plugin, "config", {}) or {}):
-            # 静默时段：网络波动直发（见下方 _notify）同样不推，避免夜间反复响铃
+        # 无覆盖时保留旧配置的快速退出；有覆盖时不能在展开分发群前截断。
+        overrides = getattr(plugin, "notification_overrides", None)
+        if not overrides and (
+            not plugin.config.get("enable_network_fluctuation_notify", True)
+            or in_quiet_hours(plugin.config)
+        ):
             return
-        # 黑白名单过滤：网络波动提示与游戏开始/结束播报一致，黑名单游戏不再推送波动提示
-        if self._skip_game(session.gameid):
-            return
+        event = {"type": "network", "sid": session.sid}
         notify_sessions = plugin._get_notify_sessions(session.group_id, session.sid)
+        if overrides:
+            now = datetime.now()
+            notify_sessions = [
+                target for target in notify_sessions if target_allows(plugin, target, event, now)
+            ]
         if not notify_sessions:
             return
         # 取当前游戏名（来自开始会话时缓存的 meta）
@@ -433,8 +480,14 @@ class SessionService:
             name = player_name or session.sid
             for session_key in notify_sessions:
                 try:
-                    await plugin.context.send_message(
-                        session_key,
+                    # 前一个目标发送期间可能进入静默或关闭播报，已筛掉的目标不补发。
+                    if not target_allows(plugin, session_key, event, datetime.now()):
+                        continue
+                    if session_key not in plugin._get_notify_sessions(session.group_id, session.sid):
+                        continue
+                    from ...shared.utils.notify_session import send_group_message
+                    await send_group_message(
+                        plugin, session_key,
                         MessageChain([Plain(f"📡 网络波动：{name} 在游玩 {game_name} 时重启游戏/网络波动了")]),
                     )
                 except Exception:

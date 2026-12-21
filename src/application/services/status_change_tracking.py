@@ -1,6 +1,6 @@
 import time
 
-from ...domain.monitoring.polling import calculate_poll_schedule
+from ...domain.monitoring.polling import calculate_poll_schedule, next_poll_deadline
 from ...domain.monitoring.presence import (
     PRESENCE_OFFLINE_DEBOUNCE_SECONDS,
     PRESENCE_OFFLINE_SUPPRESS_SECONDS,
@@ -10,7 +10,7 @@ from ...domain.monitoring.presence import (
     is_online,
     presence_transition,
 )
-from .notification_queue import enqueue_notifications
+from .notification_queue import enqueue_notifications, has_enabled_recipient
 from ...presentation.formatters.status import format_player_status
 
 _STATUS_UNSET = object()
@@ -36,15 +36,25 @@ class StatusChangeTrackingMixin:
         for sid in steam_ids:
             # 检测循环只消费本轮批量结果；没有覆盖值就跳过，禁止打网单查。
             if not single_sid or status_override is _STATUS_UNSET:
-                logs.append(f"{sid}: 获取失败")
+                logs.append("玩家状态获取失败：缺少批查结果")
                 continue
             status = status_override
             if not status:
-                logs.append(f"{sid}: 获取失败")
+                logs.append("玩家状态获取失败：本轮未返回")
                 continue
             current_gameid = status.get("gameid")
             current_game = status.get("gameextrainfo")
             current_game_name = await self.get_chinese_game_name(current_gameid, current_game) if current_gameid else (current_game or "")
+            # The batch request or name lookup may have overlapped a primary switch.
+            def stale():
+                return hasattr(self, "monitor_admin") and (
+                    sid not in self.group_steam_ids.get(group_id, ())
+                    or not self.group_monitor_enabled.get(group_id, True)
+                    or getattr(self, "_poll_stopping", False)
+                    or (not skip_push and group_id not in self.running_groups))
+
+            if stale():
+                continue
             player_name = self._resolve_bind_name(sid, status.get("name") or sid)
             previous = last_states.get(sid)
             _, events = await self.session_service.handle(
@@ -57,6 +67,8 @@ class StatusChangeTrackingMixin:
                 status=status,
                 skip_push=skip_push,
             )
+            if stale():
+                continue
             last_states[sid] = status
             next_poll = self.next_poll_time.setdefault(group_id, {})
             poll_interval, poll_level_str = calculate_poll_schedule(
@@ -67,11 +79,9 @@ class StatusChangeTrackingMixin:
                 fixed_interval=self.fixed_poll_interval,
                 intervals=self.smart_poll_intervals,
             )
-            interval_min = poll_interval // 60
-            next_time = ((now // 60) + max(1, (poll_interval + 59) // 60)) * 60
-            if interval_min >= 1 and interval_min in list(self.smart_poll_intervals)[1:]:
-                next_time = ((now // 60) // interval_min + 1) * interval_min * 60
-            next_poll[sid] = next_time
+            next_poll[sid] = next_poll_deadline(now, poll_interval, self.fixed_poll_interval, self.smart_poll_intervals)
+            self.__dict__.setdefault("_player_poll", {}).setdefault(sid, {}).update(
+                interval=poll_interval, schedule=poll_level_str)
             # presence 跟踪必须在 next_poll 写入之后：防抖待定要钳制复查轮询，
             # 放在前面会被上面的自然调度值覆盖。
             self._track_presence(group_id, sid, previous, status, events, player_name, now, skip_push, next_poll)
@@ -138,7 +148,7 @@ class StatusChangeTrackingMixin:
                 return
             if any(event.kind == "started" for event in events):
                 return
-            if not self.config.get("enable_user_online_notify", False):
+            if not has_enabled_recipient(self, group_id, sid, "online"):
                 return
             # 用全局 online_since 作事件键：多群/联动推送共用同一去重键
             self._enqueue_presence(
@@ -148,7 +158,7 @@ class StatusChangeTrackingMixin:
 
         # 下线转换：进入 180 秒防抖待定（多群合并，不覆盖已有时长/截止时间）
         existing = pending.get(key)
-        if not self.config.get("enable_user_offline_notify", False):
+        if not self._offline_notify_enabled(key, group_id):
             # 开关关闭：不建待定，已有待定也直接取消
             if existing is not None:
                 pending.pop(key, None)
@@ -200,6 +210,19 @@ class StatusChangeTrackingMixin:
         self._save_presence_state()
         self._clamp_recheck_poll(key, now, next_poll)
 
+    def _offline_notify_enabled(self, sid, group_id=None):
+        """一名玩家只维护一个防抖窗口，旧多主群数据也不能由一个静音群取消其他群的待定。"""
+        if not getattr(self, "notification_overrides", None):
+            return has_enabled_recipient(self, group_id, sid, "offline")
+        groups = {str(group_id)} if group_id is not None else set()
+        groups.update(str(gid) for gid, players in self.group_steam_ids.items()
+                      if any(str(player) == sid for player in players))
+        return any(
+            self.group_monitor_enabled.get(gid, True)
+            and has_enabled_recipient(self, gid, sid, "offline")
+            for gid in groups
+        )
+
     def _clamp_recheck_poll(self, key, now, next_poll):
         """防抖窗口内把该玩家的下次轮询钳到 60 秒，确保窗口结束前有新鲜快照。"""
         pending = self._presence_pending_offline
@@ -239,7 +262,7 @@ class StatusChangeTrackingMixin:
             if now < item.get("deadline", 0):
                 continue
 
-            if not self.config.get("enable_user_offline_notify", False):
+            if not self._offline_notify_enabled(key):
                 pending.pop(key, None)
                 online_since.pop(key, None)
                 settled_at[key] = now
@@ -300,8 +323,8 @@ class StatusChangeTrackingMixin:
 
     def _enqueue_presence(self, group_id, sid, player_name, event_time, kind, online_minutes):
         """presence 通知入队，复用游戏通知的合并发送、去重与失败重试管线。"""
-        if not self.config.get("notify_send_text", True):
-            # 上线/下线是纯文本通知；文本关闭时没有可发送内容，直接丢弃
+        from ...plugin.web_fields import presence_options
+        if not any(presence_options(self.config)):
             return
         enqueue_notifications(self, group_id, [{
             "type": kind,
