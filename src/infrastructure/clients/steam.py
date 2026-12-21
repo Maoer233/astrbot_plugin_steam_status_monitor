@@ -1,11 +1,15 @@
 import asyncio
 import json
+import math
 import os
+import random
+from email.utils import parsedate_to_datetime
 import time
 
 import httpx
 
 from ...infrastructure.clients.errors import ProviderError
+from ...infrastructure.clients.status_keys import available_index, status_keys, take_index, unavailable_reason
 from ...shared.logging import format_exception, logger
 from ...shared.network import httpx_client_kwargs
 from ...shared.utils.price import store_region_candidates
@@ -170,6 +174,108 @@ def classify_steam_store_error(exc) -> ProviderError:
     return ProviderError("UPSTREAM_ERROR", "Steam 商店请求失败", retryable=True)
 
 
+def _status_backoff(response, delay):
+    if _status_limited(response):
+        value = getattr(response, "headers", {}).get("Retry-After")
+        if isinstance(value, str):
+            try:
+                seconds = float(value)
+            except ValueError:
+                try:
+                    seconds = parsedate_to_datetime(value).timestamp() - time.time()
+                except (ValueError, TypeError, OverflowError, OSError):
+                    seconds = None
+            if seconds is not None and math.isfinite(seconds):
+                # 只设置单 Key 的恢复时间，不阻塞整个轮询；尊重较长的 Retry-After。
+                return max(0, seconds)
+    return random.uniform(0.5, 1.5) * delay
+
+
+def _status_url(owner, ids, probe=None):
+    if probe is None:
+        index = take_index(owner)
+        if index is None:
+            return None
+    else:
+        index, revision = probe
+        if revision != owner._status_key_revision or status_keys(owner)[index] is not owner._status_probe:
+            return None
+    pool = owner.steam_api_keys
+    url = (f"{owner.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
+           f"?key={pool[index]}&steamids={ids}")
+    return status_keys(owner)[index], url
+
+
+def _status_limited(response):
+    return (getattr(response, "status_code", None) in (420, 429)
+            or getattr(response, "headers", {}).get("x-eresult") == "84")
+
+
+async def pooled_get(owner, client, url, params, kind):
+    """One auxiliary request; the caller retains its existing retry budget and privacy semantics."""
+    if owner is None:
+        return await client.get(url, params=params)
+    index = take_index(owner)
+    if index is None:
+        return None
+    state = status_keys(owner)[index]
+    state.auxiliary_busy += 1
+    state.auxiliary[kind] = state.auxiliary.get(kind, 0) + 1
+    try:
+        response = await client.get(url, params={**params, "key": owner.steam_api_keys[index]})
+        if _status_limited(response):
+            state.auxiliary_error = "rate_limited"
+            state.auxiliary_limits += 1
+            state.cool(max(1, _status_backoff(response, 60)))
+        elif response.status_code == 403 or (response.status_code == 401 and kind != "achievement"):
+            state.auxiliary_error = "auth"
+            state.cool(300)
+        elif response.status_code >= 500:
+            state.auxiliary_error = "http"
+        elif response.status_code == 200 and not state.cooldown_until:
+            state.auxiliary_error = ""
+        return response
+    except httpx.RequestError:
+        state.auxiliary_error = "network"
+        raise
+    finally:
+        state.auxiliary_busy -= 1
+
+
+def _status_response(response):
+    if _status_limited(response):
+        return "rate_limited", None
+    if response.status_code in (401, 403):
+        return "auth", None
+    if response.status_code != 200:
+        return "http", None
+    payload = response.json().get("response")
+    players = payload.get("players") if isinstance(payload, dict) else None
+    if not isinstance(players, list) or not all(isinstance(p, dict) for p in players):
+        return "invalid_response", None
+    return "", players
+
+
+def _player_status(player):
+    return {
+        "name": player.get("personaname"),
+        "gameid": player.get("gameid"),
+        "lastlogoff": player.get("lastlogoff"),
+        "gameextrainfo": player.get("gameextrainfo"),
+        "personastate": player.get("personastate", 0),
+        "avatarfull": player.get("avatarfull"),
+        "avatar": player.get("avatar"),
+    }
+
+
+class StatusBatch(dict):
+    """保持 SID → 状态的字典接口。失败分类仅随本次调用返回，不进入玩家数据。"""
+
+    def __init__(self):
+        super().__init__()
+        self.failure_reasons = set()
+
+
 class SteamClientMixin:
     def _remember_store_error(self, error: ProviderError):
         self.last_store_error = error
@@ -182,124 +288,103 @@ class SteamClientMixin:
         """获取 Steam 玩家原始摘要，由应用层负责字段本地化与展示。"""
         if not self.API_KEY:
             raise SteamClientError("未配置 Steam API Key")
-        url = (
-            f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-            f"?key={self.API_KEY}&steamids={steam_id}"
-        )
-        try:
-            async with httpx.AsyncClient(
-                timeout=15,
-                **httpx_client_kwargs(self.proxy),
-            ) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                players = response.json().get("response", {}).get("players", [])
-                return players[0] if players else None
-        except Exception as exc:
-            logger.warning(f"获取 Steam 玩家摘要失败: {format_exception(exc)} (SteamID: {steam_id})")
-            raise SteamClientError(f"Steam API 请求失败: {format_exception(exc)}") from exc
+        players = await self._fetch_status_players(steam_id, 1)
+        if players is None:
+            raise SteamClientError("Steam API 请求失败，请查看 Key 状态与冷却时间")
+        return players[0] if players else None
 
-    async def fetch_player_status(self, steam_id, retry=None):
-        '''拉取单个玩家的 Steam 状态，失败自动重试多次并指数退避'''
-        url = (
-            f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-            f"?key={self.API_KEY}&steamids={steam_id}"
-        )
-        delay = 1
-        retry = retry if retry is not None else self.RETRY_TIMES
-        for attempt in range(retry):
+    async def _fetch_status_players(self, ids, attempts, *, probe=None, failure_reasons=None):
+        """单查和每个批次共用同一尝试上限，换 Key 不补发额外请求。"""
+        reason = None
+        for attempt in range(attempts):
+            if probe is None and available_index(self) is None:
+                break
+            state = resp = None
             try:
                 async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
-                    resp = await client.get(url)
-                    if resp.status_code != 200:
-                        raise Exception(f"HTTP {resp.status_code}")
+                    # 进入异步上下文期间可能已重载配置或触发冷却，发送前再取一次。
+                    selected = _status_url(self, ids, probe)
+                    if selected is None:
+                        break
+                    state, url = selected
+                    failures_at_start = state.failures
+                    state.requests += 1
+                    from time import perf_counter
+                    started = perf_counter()
                     try:
-                        data = resp.json()
-                    except Exception as je:
-                        raise Exception(f"JSON解析失败: {je}")
-                    resp_data = data.get('response')
-                    if not isinstance(resp_data, dict):
-                        raise Exception(f"Steam 返回异常响应（类型={type(resp_data).__name__}，值={resp_data}），疑似 API Key 无效或触发限流")
-                    if not resp_data.get('players'):
-                        raise Exception("响应中无玩家数据")
-                    player = data['response'].get('players')[0]
-                    # 返回更多字段，包括头像
-                    return {
-                        'name': player.get('personaname'),
-                        'gameid': player.get('gameid'),
-                        'lastlogoff': player.get('lastlogoff'),
-                        'gameextrainfo': player.get('gameextrainfo'),
-                        'personastate': player.get('personastate', 0),
-                        'avatarfull': player.get('avatarfull'),
-                        'avatar': player.get('avatar')
-                    }
-            except Exception as e:
-                logger.warning(f"拉取 Steam 状态失败: {format_exception(e)} (SteamID: {steam_id}, 第{attempt+1}次重试)")
-                if attempt < retry - 1:
-                    await asyncio.sleep(delay)
-                    delay *= 2
-        logger.error(f"SteamID {steam_id} 状态获取失败，已重试{retry}次")
+                        resp = await client.get(url)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        state.elapsed_ms += (perf_counter() - started) * 1000
+                        raise
+                    state.elapsed_ms += (perf_counter() - started) * 1000
+                reason, players = _status_response(resp)
+                if not reason:
+                    state.succeed(failures_at_start)
+                    return players
+            except asyncio.CancelledError:
+                if state is not None:
+                    state.cancelled += 1
+                raise
+            except Exception:
+                # URL、响应正文和底层异常可能含凭据，只记录固定错误分类。
+                reason = "invalid_response" if resp is not None else "network"
+
+            delay = 2 ** min(attempt, 6)
+            if state is not None:
+                cooldown = 0
+                if reason == "rate_limited":
+                    cooldown = max(1, _status_backoff(resp, 2 ** min(state.streak + 1, 8)))
+                elif reason == "auth":
+                    cooldown = 300
+                elif state.streak >= 2:
+                    cooldown = _status_backoff(None, 2 ** min(state.streak, 6))
+                state.fail(reason, cooldown)
+            logger.warning("Steam 状态查询失败 (%s, 尝试 %s/%s)", reason, attempt + 1, attempts)
+            if attempt + 1 < attempts and available_index(self) is not None:
+                # Retry-After 约束失败的 Key，其他 Key 仍执行有抖动的指数退避。
+                await asyncio.sleep(_status_backoff(None, delay))
+        # 重试后成功的分片不会走到这里，避免把已恢复的瞬时错误记为轮询失败。
+        if failure_reasons is not None and reason:
+            failure_reasons.add(reason)
         return None
 
+    async def fetch_player_status(self, steam_id, retry=None):
+        """单查与批查共享轮换、冷却和统计。"""
+        players = await self._fetch_status_players(steam_id, self.RETRY_TIMES if retry is None else retry)
+        return _player_status(players[0]) if players else None
+
     async def fetch_player_statuses_batch(self, steam_ids, retry=None):
-        '''批量拉取多个玩家的 Steam 状态（单次请求最多 100 个 ID）。
-        返回 {steamid: status_dict}，缺失或失败的 sid 不在返回字典中。
-        Steam GetPlayerSummaries/v2 支持逗号分隔的 steamids，一次最多 100 个，
-        相比逐个请求可大幅降低 API 调用次数，避免触发 Steam 限流（429 / x-eresult:84）。
-        '''
-        if not steam_ids or not self.API_KEY:
-            return {}
-        result = {}
-        retry = retry if retry is not None else self.RETRY_TIMES
-        # 分片：每 100 个 ID 一批
-        BATCH_SIZE = 100
-        id_batches = [steam_ids[i:i+BATCH_SIZE] for i in range(0, len(steam_ids), BATCH_SIZE)]
-        for batch in id_batches:
-            ids_str = ",".join(batch)
-            url = (
-                f"{self.STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-                f"?key={self.API_KEY}&steamids={ids_str}"
+        """每批最多 100 个 ID。缺失或失败的玩家不串行补查。"""
+        result = StatusBatch()
+        if not steam_ids:
+            return result
+        if not self.API_KEY:
+            result.failure_reasons.add("no_key")
+            return result
+        attempts = self.RETRY_TIMES if retry is None else retry
+        if attempts <= 0:
+            result.failure_reasons.add("disabled")
+            return result
+        for start in range(0, len(steam_ids), 100):
+            batch = steam_ids[start:start + 100]
+            players = await self._fetch_status_players(
+                ",".join(batch), attempts, failure_reasons=result.failure_reasons,
             )
-            delay = 1
-            for attempt in range(retry):
-                try:
-                    async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
-                        resp = await client.get(url)
-                        if resp.status_code != 200:
-                            raise Exception(f"HTTP {resp.status_code}")
-                        data = resp.json()
-                        resp_data = data.get('response')
-                        if not isinstance(resp_data, dict):
-                            logger.warning(f"[批量查询] Steam 返回异常响应（类型={type(resp_data).__name__}，值={resp_data}），疑似 API Key 无效或触发限流，本批降级处理")
-                            resp_data = {}
-                        players = resp_data.get('players') or []
-                        for player in players:
-                            sid = player.get('steamid')
-                            if sid and sid in batch:
-                                result[sid] = {
-                                    'name': player.get('personaname'),
-                                    'gameid': player.get('gameid'),
-                                    'lastlogoff': player.get('lastlogoff'),
-                                    'gameextrainfo': player.get('gameextrainfo'),
-                                    'personastate': player.get('personastate', 0),
-                                    'avatarfull': player.get('avatarfull'),
-                                    'avatar': player.get('avatar')
-                                }
-                        # 成功处理本批，跳出重试
-                        missing = [s for s in batch if s not in result]
-                        if missing:
-                            logger.warning(f"[批量查询] 以下 SteamID 在响应中缺失（可能无效/隐私）: {missing}")
-                        break
-                except Exception as e:
-                    logger.warning(f"[批量查询] 失败: {format_exception(e)} (本批 {len(batch)} 个 ID, 第{attempt+1}次重试)")
-                    if attempt < retry - 1:
-                        await asyncio.sleep(delay)
-                        delay *= 2
-                    else:
-                        logger.error(
-                            f"[批量查询] 本批彻底失败，跳过本轮（不再串行单查，避免把主循环拖死）: "
-                            f"{len(batch)} 个 ID"
-                        )
+            if players is None:
+                if available_index(self) is None:
+                    result.failure_reasons.add(unavailable_reason(self))
+                    break
+                continue
+            for player in players:
+                sid = player.get("steamid")
+                if sid and sid in batch:
+                    result[sid] = _player_status(player)
+            missing_count = sum(sid not in result for sid in batch)
+            if missing_count:
+                result.failure_reasons.add("missing_players")
+                logger.warning("[批量查询] 响应中缺少 %s 名玩家（可能无效或受隐私设置限制）", missing_count)
         return result
 
     async def fetch_owned_games(self, steam_id, include_appinfo=False, include_played_free_games=True, retry=None):
@@ -319,7 +404,6 @@ class SteamClientMixin:
             raise SteamClientError("SteamID 格式无效")
         url = f"{self.STEAM_API_BASE}/IPlayerService/GetOwnedGames/v1/"
         params = {
-            "key": self.API_KEY,
             "steamid": sid,
             "include_appinfo": 1 if include_appinfo else 0,
             "include_played_free_games": 1 if include_played_free_games else 0,
@@ -330,8 +414,10 @@ class SteamClientMixin:
         for attempt in range(attempts):
             try:
                 async with httpx.AsyncClient(timeout=20, **httpx_client_kwargs(self.proxy)) as client:
-                    resp = await client.get(url, params=params)
-                if resp.status_code == 429:
+                    resp = await pooled_get(self, client, url, params, "owned")
+                    if resp is None:
+                        raise OwnedGamesRateLimited("暂无可用 Key，请稍后重试")
+                if _status_limited(resp):
                     raise OwnedGamesRateLimited("Steam 游戏库接口请求受限（HTTP 429）")
                 if resp.status_code >= 500:
                     raise RuntimeError(f"HTTP {resp.status_code}")
@@ -422,13 +508,12 @@ class SteamClientMixin:
         '''调用 Steam ResolveVanityURL 接口把自定义 ID 转成 SteamID64'''
         if not self.API_KEY or not vanity:
             return None
-        url = (
-            f"{self.STEAM_API_BASE}/ISteamUser/ResolveVanityURL/v1/"
-            f"?key={self.API_KEY}&vanityurl={vanity}"
-        )
+        url = f"{self.STEAM_API_BASE}/ISteamUser/ResolveVanityURL/v1/"
         try:
             async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
-                resp = await client.get(url)
+                resp = await pooled_get(self, client, url, {"vanityurl": vanity}, "vanity")
+                if resp is None:
+                    return None
                 if resp.status_code != 200:
                     logger.warning(f"[vanity解析] HTTP {resp.status_code} (vanity={vanity})")
                     return None
@@ -443,7 +528,7 @@ class SteamClientMixin:
                 logger.warning(f"[vanity解析] 失败 success={success} (vanity={vanity})")
                 return None
         except Exception as e:
-            logger.warning(f"[vanity解析] 异常: {e} (vanity={vanity})")
+            logger.warning("[vanity解析] 异常: %s", type(e).__name__)
             return None
 
     async def _review_summary(self, appid, language="all"):

@@ -425,8 +425,10 @@ class SteamReviewMigrationTests(unittest.IsolatedAsyncioTestCase):
             return await original(appid, language)
 
         client._review_summary = flaky
-        reviews = await client.fetch_game_reviews_both("570")
+        with patch("src.infrastructure.clients.steam.httpx.AsyncClient", _ScriptedClient):
+            reviews = await client.fetch_game_reviews_both("570")
 
+        self.assertEqual(1, len(_ScriptedClient.calls))
         self.assertIsNone(reviews["all"])
         self.assertEqual("特别好评", reviews["schinese"]["text"])
 
