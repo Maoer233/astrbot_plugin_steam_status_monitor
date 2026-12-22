@@ -163,4 +163,5 @@ def test_presence_survives_unusable_font_size(abnormal_font):
         "测试玩家", "offline", online_minutes=45, event_time="12:05",
     ) as image:
         assert image.mode == "RGB" and image.size == (512, 192)
-    _assert_integer_text_positions(abnormal_font, "测试玩家", "已离线 · 本次在线 45.0分钟")
+    # 状态文案是独立绘制的一段；时长在胶囊内居中，不依赖字号推导坐标
+    _assert_integer_text_positions(abnormal_font, "测试玩家", "已离线")

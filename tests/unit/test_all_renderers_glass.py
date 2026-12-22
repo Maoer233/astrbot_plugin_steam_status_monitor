@@ -101,17 +101,19 @@ def test_game_end_glass_paints_status_luck_panel_gameid_and_outer_version(steam_
     )
 
 
-@pytest.mark.parametrize(("kind", "label"), [
-    ("online", "已上线"),
-    ("offline", "已离线 · 本次在线 45.0分钟"),
+@pytest.mark.parametrize(("kind", "labels"), [
+    ("online", ("已上线",)),
+    ("offline", ("已离线", "本次在线 45.0分钟")),
 ])
-def test_presence_glass_paints_direction_and_duration(steam_render_font, kind, label):
+def test_presence_glass_paints_direction_and_duration(steam_render_font, kind, labels):
     def render():
         return render_presence_image("合成玩家", kind, online_minutes=45, event_time="12:05")
 
     with render() as card:
         assert card.size == (512, 192)
-    _assert_label_pixels(render, label, lambda size: (156, 95, size[0] - 28, 126))
+    # 状态文案与时长胶囊都在头像右侧的面板文字列内（右侧留给大号时间块）
+    for label in labels:
+        _assert_label_pixels(render, label, lambda size: (156, 50, size[0] - 28, 150))
 
 
 @pytest.mark.usefixtures("steam_render_font")

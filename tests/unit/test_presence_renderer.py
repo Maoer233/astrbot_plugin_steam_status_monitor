@@ -10,7 +10,6 @@ from PIL import Image, ImageChops
 from src.presentation.renderers.presence import (
     IMG_H,
     IMG_W,
-    MAX_IMG_W,
     render_presence,
     render_presence_image,
 )
@@ -40,9 +39,7 @@ class PresenceRendererTests(unittest.TestCase):
     def test_long_nickname_stays_bounded_and_single_height(self):
         long_name = "迦勒底冠位指定超级无敌超长备注名称测试玩家ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         img = render_presence_image(long_name, "offline", online_minutes=120.0, version="4.13.3")
-        self.assertEqual(IMG_H, img.size[1])
-        self.assertGreaterEqual(img.size[0], IMG_W)
-        self.assertLessEqual(img.size[0], MAX_IMG_W)
+        self.assertEqual((IMG_W, IMG_H), img.size)
 
     def test_watermark_drawn_outside_bottom_right_panel(self):
         plain = render_presence_image("Alice", "online", event_time=1760000000, version=None)
