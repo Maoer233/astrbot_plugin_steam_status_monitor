@@ -6,7 +6,7 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-from ...shared.config_policy import SECRET_MASK, is_masked, parse_bool
+from ...plugin.web_fields import MASK, QQ_PRIVATE, parse_bool, resolve_private_fields
 
 DEFAULT_QQ_MENU_COMMANDS = [
     {"command": "/steam help", "description": "查看 Steam 插件指令帮助"},
@@ -33,7 +33,7 @@ _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 
 def mask_secret(secret: Any) -> str:
-    return SECRET_MASK if secret else ""
+    return MASK if secret else ""
 
 
 def normalise_qq_official_settings(
@@ -42,40 +42,46 @@ def normalise_qq_official_settings(
     current_secret: str = "",
     current: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """按现有配置叠加局部更新；密钥用显式操作清空。"""
-    if set(data) - set(QQ_OFFICIAL_DEFAULTS) - {"clear_secret", "clear_callback"}:
+    """按现有配置叠加局部更新；空串/占位符保留，清空只接受显式操作。
+
+    同时兼容共享契约的 ``clear_fields`` 与旧版 QQ 专用的
+    ``clear_secret`` / ``clear_callback`` 开关；两种写法都不会把掩码写回配置。
+    """
+    if not isinstance(data, dict):
+        raise ValueError("配置内容必须是对象")
+    patch = dict(data)
+    clear = patch.get("clear_fields", [])
+    if not isinstance(clear, list):
+        raise ValueError("清空字段必须是列表")
+    clear = list(clear)
+    for flag, key in (("clear_secret", "qq_official_secret"), ("clear_callback", "qq_official_callback_url")):
+        if parse_bool(patch.pop(flag, False)) and key not in clear:
+            clear.append(key)
+    patch["clear_fields"] = clear
+    patch = resolve_private_fields(patch, QQ_PRIVATE)
+    if patch.keys() - QQ_OFFICIAL_DEFAULTS.keys():
         raise ValueError("请求包含不支持的 QQ 配置项")
-    prior = {key: (current or {}).get(key, default) for key, default in QQ_OFFICIAL_DEFAULTS.items()}
-    prior["qq_official_secret"] = (current or {}).get("qq_official_secret", current_secret)
-    clear_secret = parse_bool(data.get("clear_secret", False))
-    clear_callback = parse_bool(data.get("clear_callback", False))
-    data = {**prior, **data}
+    data = {"qq_official_secret": current_secret, **(current or {}), **patch}
     result = dict(QQ_OFFICIAL_DEFAULTS)
-    result["qq_official_enabled"] = parse_bool(data["qq_official_enabled"])
+    result["qq_official_enabled"] = parse_bool(data.get("qq_official_enabled", False))
     result["qq_official_appid"] = str(data.get("qq_official_appid", "") or "").strip()
 
-    raw_secret = data["qq_official_secret"]
+    raw_secret = data.get("qq_official_secret", "")
+    if raw_secret is None:
+        raw_secret = ""
     if not isinstance(raw_secret, str):
         raise ValueError("机器人密钥必须是文本")
-    if clear_secret:
-        result["qq_official_secret"] = ""
-    elif is_masked(raw_secret) or not raw_secret.strip():
-        result["qq_official_secret"] = prior["qq_official_secret"]
-    else:
-        result["qq_official_secret"] = raw_secret.strip()
-    raw_callback = data["qq_official_callback_url"]
+    raw_callback = data.get("qq_official_callback_url", "")
+    if raw_callback is None:
+        raw_callback = ""
     if not isinstance(raw_callback, str):
         raise ValueError("回调地址必须是文本")
-    if clear_callback:
-        result["qq_official_callback_url"] = ""
-    elif is_masked(raw_callback) or not raw_callback.strip():
-        result["qq_official_callback_url"] = prior["qq_official_callback_url"]
-    else:
-        result["qq_official_callback_url"] = raw_callback.strip()
+    result["qq_official_secret"] = raw_secret.strip()
+    result["qq_official_callback_url"] = raw_callback.strip()
     result["qq_official_message_format"] = str(
         data.get("qq_official_message_format", "plain") or "plain"
     ).strip().lower()
-    result["qq_menu_enabled"] = parse_bool(data["qq_menu_enabled"])
+    result["qq_menu_enabled"] = parse_bool(data.get("qq_menu_enabled", False))
     result["qq_menu_scope"] = str(
         data.get("qq_menu_scope", "group") or "group"
     ).strip().lower()

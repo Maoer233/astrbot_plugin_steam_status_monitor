@@ -12,6 +12,7 @@ from PIL import Image
 import pytest
 
 from src.domain.monitoring.state import MonitorStateStore
+from src.infrastructure.clients import steam as steam_client
 from src.presentation.renderers import game_start
 from src.presentation.web import admin_api
 
@@ -64,6 +65,20 @@ def _make_plugin(tmp_path):
     return SimpleNamespace(
         data_dir=str(tmp_path),
         config={},
+        # PR74 新增路由（/groups/backups、/monitor/health、/poll/* 等）读取的插件属性。
+        max_group_size=20,
+        notification_overrides={},
+        group_monitor_enabled={GID: True},
+        group_achievement_enabled={GID: True},
+        group_aliases={},
+        playing_sessions={},
+        running_groups={GID},
+        next_poll_time={GID: {SID: 0}},
+        _player_poll={},
+        _storage_versions={},
+        # 只读诊断入口：合成插件没有真实轮询循环，返回最小合法负载。
+        poll_diagnostics=lambda: {},
+        manual_poll_wait=lambda: 0,
         proxy=None,
         API_KEY="fixture-steam-key",
         SGDB_API_KEY="fixture-sgdb-key",
@@ -101,6 +116,9 @@ def _mock_http(monkeypatch):
         key = (request.url.host, request.url.path)
         seen.append(key)
         assert request.method == "GET" and key in expected, f"unexpected mock request: {key}"
+        if request.url.path == "/ISteamUser/GetPlayerSummaries/v2/":
+            # PR74 的 Key 探测通过 _status_response 解析，必须是合法的 playerstats 结构。
+            return httpx.Response(200, json={"response": {"players": []}})
         return httpx.Response(200, json={})
 
     def offline_client(*_args, **_kwargs):
@@ -129,6 +147,10 @@ async def test_all_get_routes_are_reachable(tmp_path, monkeypatch, steam_render_
     ))
     expected_http, seen_http = _mock_http(monkeypatch)
     plugin = _make_plugin(tmp_path)
+    # PR74 的 /test/steam 走多 Key 探测（probe_status_key → _fetch_status_players）。
+    plugin._fetch_status_players = steam_client.SteamClientMixin._fetch_status_players.__get__(
+        plugin, type(plugin),
+    )
     context = RecordingContext()
     admin_api.WebAdminAPI(plugin).register_routes(context)
     prefix = f"/{admin_api.PLUGIN_NAME}"
@@ -138,6 +160,9 @@ async def test_all_get_routes_are_reachable(tmp_path, monkeypatch, steam_render_
         "/heatmap/data": {"period": "30", "group_id": GID},
         "/heatmap/player/<steamid>": {"period": "90"},
         "/players/search": {"q": PLAYER},
+        # PR74 新增的按群/按玩家只读诊断路由需要显式目标。
+        "/groups/notifications": {"group_id": GID},
+        "/poll/player": {"steamid": SID},
     }
     match_info = {"steamid": SID, "group_id": GID, "gameid": APPID}
     results = {}
@@ -147,7 +172,11 @@ async def test_all_get_routes_are_reachable(tmp_path, monkeypatch, steam_render_
         path = route.removeprefix(prefix)
         # Call the registered safe_api wrapper too; only its SDK request context
         # is stubbed. No dashboard server, bot config or production data is used.
-        request = SimpleNamespace(query=queries.get(path, {}), path_params=match_info)
+        # PR74 的敏感 GET 路由（如 /groups/backups）要求 Dashboard 已登录身份：
+        # _PluginPageRequest 读取 request.username 判定 _logged_in。
+        request = SimpleNamespace(
+            query=queries.get(path, {}), path_params=match_info, username="smoke-admin",
+        )
         with monkeypatch.context() as request_context:
             request_context.setattr(admin_api, "request", request)
             response = await asyncio.wait_for(handler(), timeout=30)
@@ -167,7 +196,11 @@ async def test_all_get_routes_are_reachable(tmp_path, monkeypatch, steam_render_
     activity = results["/heatmap/activity"]
     assert len(activity["buckets"]) == 144 and activity["bucket_minutes"] == 10
     assert results["/groups"]["groups"][GID][0]["sid"] == SID
-    assert results["/groups/names"] == {"group_names": {GID: "合成群"}}
+    # PR74 的 /groups/names 在 group_names 之外还返回别名/启停/成员发现统计。
+    names = results["/groups/names"]
+    assert names["group_names"] == {GID: "合成群"}
+    assert names["group_aliases"] == {}
+    assert names["group_enabled"] == {GID: True}
     assert results["/groups/<group_id>/players"]["players"][0]["sid"] == SID
     assert results["/bindings"]["bindings"][0]["steamid"] == SID
     assert results["/push/settings"]["all_groups"] == [GID]

@@ -19,6 +19,7 @@ from ...infrastructure.clients.steam import (
 )
 from ...infrastructure.persistence.owned_games_store import OwnedGamesStore
 from ...shared.logging import logger
+from .notification_queue import target_allows
 
 PENDING_MAX_TRIES = 5
 MIN_INTERVAL_SECONDS = 600
@@ -234,7 +235,7 @@ class OwnedGamesService:
         """独立后台循环：60s 后首轮同步（新玩家静默建基线；已有基线者补播停机期间新增），随后按周期同步（默认 1800s）。"""
         logger.info(
             f"[游戏库] 新入库播报服务启动：间隔 {self._interval()}s，"
-            f"播报开关 {'开启' if self._enabled() else '关闭'}，"
+            f"全局播报默认{'开启' if self._enabled() else '关闭'}，"
             f"已加载 {len(self.store.players)} 位玩家快照，60 秒后执行首轮同步"
         )
         await asyncio.sleep(60)
@@ -431,13 +432,37 @@ class OwnedGamesService:
 
     # ================= 播报与补发 =================
 
+    def _allowed_targets(self, group_id, sid, now):
+        """从主群展开实际会话。只筛选播报，不影响游戏库采集、差分和预算。"""
+        plugin = self.plugin
+        if not (getattr(plugin, "group_monitor_enabled", {}) or {}).get(group_id, True):
+            return []
+        players = (getattr(plugin, "group_steam_ids", {}) or {}).get(group_id, ())
+        if not any(str(player) == sid for player in players):
+            return []
+        event = {"sid": sid, "type": "owned"}
+        route = getattr(plugin, "_get_notify_sessions", None)
+        if route is None:
+            # 仅有群级发送接口时，不伪造会话标识。
+            return [None] if target_allows(plugin, group_id, event, now) else []
+        return [
+            target for target in route(group_id, sid)
+            if target_allows(plugin, target, event, now)
+        ]
+
     async def _announce(self, sid, groups, appids, state):
         """把新增项转为播报任务：懒加载名称与商店数据，立即投递，失败进持久化补发队列。"""
-        if not self._enabled():
-            logger.info(f"[游戏库] {sid} 检出 {len(appids)} 款新增，但播报开关已关闭，仅更新本地快照")
+        observed = datetime.now()
+        routes = {}
+        for gid in groups:
+            targets = self._allowed_targets(str(gid), sid, observed)
+            if targets:
+                routes[str(gid)] = targets
+        if not routes:
+            logger.info("[游戏库] 无需播报，仅更新本地快照")
             return 0
         if self._effective_style(len(appids)) == "compact":
-            return await self._announce_compact(sid, groups, appids, state)
+            return await self._announce_compact(sid, routes, appids, state)
         max_cards = self._max_per_notify()
         now = int(time.time())
         items = []
@@ -459,7 +484,7 @@ class OwnedGamesService:
                 "added_at": now,
                 "tries": 0,
                 "render": render,
-                "groups": [str(group_id) for group_id in groups],
+                "groups": list(routes),
                 "deliveries": [],
                 "card_data": card_data if isinstance(card_data, dict) else None,
             })
@@ -470,7 +495,7 @@ class OwnedGamesService:
         self._dirty = True
         for item in items:
             try:
-                await self._flush_item_once(sid, state, item)
+                await self._flush_item_once(sid, state, item, routes)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -481,7 +506,7 @@ class OwnedGamesService:
         ]
         return len(items)
 
-    async def _announce_compact(self, sid, groups, appids, state):
+    async def _announce_compact(self, sid, routes, appids, state):
         """简洁模式：本轮新增按页合并成清单图，逐页投递。
 
         与详细模式的关键差异：**不调用 _enrich_card**，因此不会为每款游戏
@@ -511,7 +536,6 @@ class OwnedGamesService:
         # 这样页码显示的是真实进度，而不是被截断后的名义页数。
         pages = max(1, -(-len(entries) // page_size))
         shown = sum(len(chunk) for chunk in chunks)
-        group_ids = [str(group_id) for group_id in groups]
         items = []
         for page, chunk in enumerate(chunks, start=1):
             items.append({
@@ -524,7 +548,7 @@ class OwnedGamesService:
                 "added_count": len(entries),
                 "shown_count": shown,
                 "page_size": page_size,
-                "groups": list(group_ids),
+                "groups": list(routes),
                 "deliveries": [],
                 "items": chunk,
             })
@@ -532,7 +556,7 @@ class OwnedGamesService:
         self._dirty = True
         for item in items:
             try:
-                await self._flush_item_once(sid, state, item)
+                await self._flush_item_once(sid, state, item, routes)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -599,7 +623,7 @@ class OwnedGamesService:
         })
         return noti
 
-    async def _flush_item_once(self, sid, state, item):
+    async def _flush_item_once(self, sid, state, item, routes=None):
         """按 item['groups'] 执行首次投递；失败按会话粒度记入 item['deliveries']。"""
         groups = [str(group_id) for group_id in item.get("groups") or []]
         if not groups:
@@ -614,11 +638,11 @@ class OwnedGamesService:
         for group_id in groups:
             status = ((getattr(plugin, "group_last_states", {}) or {}).get(group_id) or {}).get(str(sid)) or {}
             noti = self._build_item_noti(sid, item, status, owned_count)
-            failed = await self._send_to_group(group_id, noti)
+            failed = await self._send_to_group(group_id, noti, routes)
             if failed:
                 logger.warning(f"[游戏库] 播报发送失败：{label} → 群 {group_id}，已进入补发队列")
             else:
-                logger.info(f"[游戏库] 播报已送达：{label} → 群 {group_id}")
+                logger.info("[游戏库] 本次播报已处理")
             for failed_noti in failed:
                 item.setdefault("deliveries", []).append({
                     "group_id": str(group_id),
@@ -627,28 +651,38 @@ class OwnedGamesService:
         item["groups"] = []
         self._dirty = True
 
-    async def _send_to_group(self, group_id, noti):
-        """把单条通知交给既有通知管线；返回失败的会话级重试副本。"""
+    async def _send_to_group(self, group_id, noti, routes=None):
+        """只允许收窄发现时的目标或已持久化的失败会话，不能在重试时重新广播。"""
+        group_id = str(group_id)
+        targets = self._allowed_targets(group_id, str(noti.get("sid")), datetime.now())
+        packets = []
+        for target in targets:
+            if routes is not None and target not in routes.get(group_id, ()):
+                continue
+            if target is None:
+                packets.append(dict(noti))
+            elif noti.get("_target_session", target) == target:
+                packets.append(dict(noti, _target_session=target))
+        if not packets:
+            return []
         try:
-            failed = await self.plugin._send_merged_notification(str(group_id), [dict(noti)])
+            failed = await self.plugin._send_merged_notification(group_id, packets)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception(f"[游戏库] 播报发送异常 (group_id={group_id})")
-            return [dict(noti)]
+            logger.error("[游戏库] 播报发送异常，保留原目标")
+            return packets
         return [dict(item) for item in (failed or [])]
 
     async def retry_pending(self):
         """补发上一轮失败/未完成的播报（持久化队列，重启后照常补发）。"""
-        if not self._enabled():
-            return 0
         delivered = 0
         for sid, state in list(self.store.players.items()):
-            pending = state.get("pending") or []
-            if not pending:
+            if not state.get("pending"):
                 continue
             lock = self._locks.setdefault(sid, asyncio.Lock())
             async with lock:
+                pending = state.get("pending") or []
                 remaining = []
                 for item in pending:
                     try:
@@ -672,7 +706,7 @@ class OwnedGamesService:
                 state["pending"] = remaining
                 self._dirty = True
         if delivered:
-            logger.info(f"[游戏库] 已补发 {delivered} 条未送达的新入库播报")
+            logger.info(f"[游戏库] 已处理 {delivered} 条待补发的新入库播报")
         return delivered
 
     async def _retry_item(self, sid, state, item):
@@ -682,7 +716,11 @@ class OwnedGamesService:
             return bool(item.get("groups")) or bool(item.get("deliveries"))
         new_deliveries = []
         for delivery in item.get("deliveries") or []:
-            failed = await self._send_to_group(delivery.get("group_id"), delivery.get("noti") or {})
+            noti = delivery.get("noti") or {}
+            if str(noti.get("sid")) != str(sid) or noti.get("type") not in ("owned", BATCH_KIND):
+                logger.warning("[游戏库] 已跳过与玩家或播报类型不符的补发记录")
+                continue
+            failed = await self._send_to_group(delivery.get("group_id"), noti)
             for failed_noti in failed:
                 new_deliveries.append({
                     "group_id": str(delivery.get("group_id") or ""),

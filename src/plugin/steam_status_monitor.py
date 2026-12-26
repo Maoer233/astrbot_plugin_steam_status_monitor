@@ -4,7 +4,6 @@ from astrbot.api.event import filter, AstrMessageEvent
 import time
 import asyncio
 import json
-import os
 from ..application.services.monitor_admin import MonitorAdminService
 from ..application.services.monitor_control import MonitorControlService
 from ..application.services.ranking import RankingService
@@ -22,13 +21,18 @@ from ..application.services.polling_tracking import PollingTrackingMixin
 from ..domain.monitoring import MonitorStateStore, StateBackedMonitorMixin
 from ..presentation.commands import achievement_admin, monitor, ops, rank, store
 from ..presentation.renderers.superpower import SuperpowerPicker
-from ..presentation.web.admin_api import WebAdminAPI
+try:
+    from ..presentation.web.admin_api import WebAdminAPI
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot.api.web":
+        raise
+    WebAdminAPI = None
 from ..infrastructure.persistence.plugin_data import PersistenceMixin
 from ..infrastructure.fonts import FontPackService
 from ..infrastructure.clients.steam import SteamClientMixin, initialize_steam_store_client, close_steam_store_client
 from ..application.services.qq_menu_management import QQMenuManagementMixin
 from ..shared.paths import ABILITIES_PATH
-from .runtime_config import apply_runtime_config
+from .runtime_config import ConfigSaveError, apply_runtime_config, resume_groups
 
 
 class SteamStatusMonitorV3(
@@ -52,7 +56,8 @@ class SteamStatusMonitorV3(
             logger.error("当前插件已在运行中。请重启astrbot而非重载插件")
             return
         self._ssm_running = True
-        self._plugin_version = "4.15.0"
+        self._poll_stopping = False
+        self._plugin_version = "5.0.1"
         self.context = context
         # 分群管理：所有状态数据均以 group_id 为 key
         self.group_steam_ids = {}         # {group_id: [steamid, ...]}
@@ -63,6 +68,17 @@ class SteamStatusMonitorV3(
         self._session_meta = {}           # {(group_id, sid): {player_name, game_name, avatar_url}}
         self.superpower = SuperpowerPicker(ABILITIES_PATH)
         self._game_name_cache = {}  # 修复: 游戏名缓存，防止 AttributeError
+        from ..infrastructure.persistence.data_dir import ensure_plugin_data_dir
+        from ..infrastructure.persistence.monitor_write import recover_monitor_files
+        from .shell_import import prepare, import_rows
+        self.data_dir = str(ensure_plugin_data_dir())
+        recover_monitor_files(self.data_dir)  # Before Shell preparation can read or merge existing files.
+        self._shell_incomplete = True
+        legacy = None
+        try:
+            legacy = prepare(config, self.data_dir, self)
+        except (OSError, ValueError, TypeError, ConfigSaveError) as exc:
+            logger.warning(f"[Shell] 导入未完成，请检查旧配置和数据文件后重载：{type(exc).__name__}")
         apply_runtime_config(self, config)
         self.price_candidates = PriceCandidateCache()
         self.next_poll_time = {}  # {group_id: {steamid: next_time}}
@@ -71,11 +87,8 @@ class SteamStatusMonitorV3(
         self._presence_online_since = {}
         self._presence_pending_offline = {}
         self._presence_known_online = {}  # Last valid Steam observations in this process.
-        # 数据持久化目录：统一到 AstrBot 规范的 data/plugin_data/<plugin_name>/；
-        # 升级后首次启动自动迁移旧目录 data/steam_status_monitor/ 的数据（仅一次，旧目录保留作备份）
-        from ..infrastructure.persistence.data_dir import ensure_plugin_data_dir
-        self.data_dir = str(ensure_plugin_data_dir())
-        os.makedirs(self.data_dir, exist_ok=True)
+        # PR74 的下线确认状态（结算后保留到下一个观测日），与 main 的进程内已知在线表并存。
+        self._presence_settled_offline_at = {}
         self.font_pack = FontPackService(
             self.data_dir,
             proxy=self.proxy,
@@ -85,10 +98,37 @@ class SteamStatusMonitorV3(
         )
         self._font_pack_task = self.font_pack.ensure_ready()
         self._load_group_steam_ids()  # 新增：优先从 steam_groups.json 加载
-        self._load_persistent_data()
         self._load_notify_session()
+        self._load_push_groups()
+        self.group_monitor_enabled = {}      # {group_id: bool} 监控开关
+        self.group_achievement_enabled = {}  # {group_id: bool} 成就推送开关
+        self._load_group_switches()
+        self._load_notification_overrides()
+        self._load_bind_data()
+        self.monitor_admin = MonitorAdminService(self)
+        try:
+            if legacy is not None:
+                import_rows(self, legacy, startup=True)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning(f"[Shell] 映射未完全导入，请检查文件后重载：{type(exc).__name__}")
+        largest = max(map(len, self.group_steam_ids.values()), default=0)
+        if self.max_group_size < largest:
+            self._invalid_runtime_settings.add("max_group_size")
+            self.max_group_size = largest
+            logger.warning("现有群人数超过配置容量，运行时按现有人数保护，请核对设置")
+        self._load_persistent_data()
+        if getattr(self, "_storage_errors", None):
+            self._shell_incomplete |= bool(getattr(self, "_shell_pending", None) or getattr(self, "_shell_finish", False))
+        else:
+            from .shell_import import finish_startup
+            try:
+                finish_startup(self)
+            except OSError:
+                self._shell_incomplete = True
+                logger.warning("[Shell] 进度保存失败，保留原始数据，检查权限后重载")
         # 成就监控
         self.achievement_monitor = AchievementMonitor(self.data_dir, steam_api_base=self.STEAM_API_BASE, proxy=self.proxy)
+        self.achievement_monitor.key_owner = self
         # 首次启动：校验历史成就黑名单，自动移出被误拉黑（本身有成就）的游戏；仅执行一次
         if not self.achievement_monitor.is_blacklist_verified():
             self._achievement_blacklist_verify_task = asyncio.create_task(
@@ -99,31 +139,27 @@ class SteamStatusMonitorV3(
         self.achievement_fail_count = {}    # 新增：成就查询失败计数
         # --- 新增：重启后自动推送 ---
         self.running_groups = set()  # 正在运行的群号集合
-        self.group_monitor_enabled = {}      # {group_id: bool} 监控开关
-        self.group_achievement_enabled = {}  # {group_id: bool} 成就推送开关
-        self._load_group_switches()
         self._qq_menu_lock = asyncio.Lock()
         self._platform_id = None  # 记录消息平台ID，用于WebUI自动补全通知目标
         # --- WebUI 群自动补全 notify_sessions ---
-        self._auto_fill_notify_sessions()
-        # --- 新增：重启后自动恢复所有群的轮询 ---
-        if hasattr(self, 'notify_sessions') and self.notify_sessions and self.API_KEY and self.group_steam_ids:
-            logger.info("[SteamStatusMonitor] 已配置通知目标，自动恢复监控轮询")
-            for group_id in self.notify_sessions:
-                if group_id in self.group_steam_ids and self.group_monitor_enabled.get(group_id, True):
-                    self.running_groups.add(group_id)
+        # PR74 的统一恢复入口：先自动补全通知目标，再按 MonitorAdminService 的
+        # 可轮询群规则恢复 running_groups（main 的手写循环由它取代）。
+        resume_groups(self)
+        if self.running_groups:
+            logger.info(f"[SteamStatusMonitor] 自动恢复 {len(self.running_groups)} 个主监控群的轮询")
         # --- 新增：全局日志收集与统一输出 ---
         self._last_round_logs = []  # [(group_id, logstr)]
         # --- 新增：持久化数据脏标志 + 节流保存，避免高频写盘拖慢主循环 ---
         self._data_dirty = False          # 有变更待保存
         self._last_save_time = time.time() # 上次保存时间戳
         self._save_interval = 300          # 节流间隔（秒），300秒=5分钟
+        # --- 插件启动时间戳 + 启动初始化期间的"陈旧群"标记（init 完成后清空） ---
         self._startup_time = time.time()  # Used by the group-state freshness helper.
+        self._startup_stale_groups = {}
         # 主循环等待初始化任务完成，避免整分轮询抢在启动基线之前播报。
         # 两个任务仍独立保留引用，由 terminate 统一取消。
-        self._init_poll_task = asyncio.create_task(self.init_poll_time_once())
         self._poll_loop_task = asyncio.create_task(self.global_poll_and_log_loop())
-        self._load_push_groups()  # <--- 修复：确保push_groups属性初始化
+        self._init_poll_task = asyncio.create_task(self.init_poll_time_once())
         # --- 排行榜功能：游玩时长记录 + 去重缓存 + 每日推送开关 ---
         self.play_records = {}              # {date_str: {steamid: {gameid: {name, minutes}}}}
         self.session_records = {}           # {steamid: [session_dict]} 甘特图/热力图数据
@@ -139,7 +175,6 @@ class SteamStatusMonitorV3(
             initialize_steam_store_client(self)
         )
         self.monitor_control = MonitorControlService(self)
-        self.monitor_admin = MonitorAdminService(self)
         self.player_status_view = PlayerStatusViewService(self)
         self.rank_view = RankViewService(self)
         self.rank_push_groups = []          # 开启了每日排行榜推送的群列表
@@ -148,26 +183,32 @@ class SteamStatusMonitorV3(
         self._load_play_records()
         self._load_session_records()
         self._load_rank_push_groups()
-        # QQ-SteamID 绑定数据
-        self._bind_data = {}  # {qq: {sid, nickname}}
-        self._load_bind_data()
+        self._rank_loop_task = asyncio.create_task(self.daily_rank_loop())
         # --- 通知合并缓冲区：SessionService 将开始/结束通知写入此队列，由主轮询统一 flush ---
         self._pending_end_notifications = {}  # {group_id: [notification_dict, ...]}
         # --- 游戏库新入库播报：独立服务 + 独立后台 task（默认 30 分钟一轮，不阻塞主轮询） ---
         self.owned_games = OwnedGamesService(self)
         self._owned_games_task = asyncio.create_task(self.owned_games.run_loop())
         # --- AstrBot Plugin Pages 管理后台 ---
-        self.web_api = WebAdminAPI(self)
-        self.web_api.register_routes(context)
-        logger.info("[WebAdmin] 管理页面已注册到 AstrBot 内置 WebUI")
+        self.web_api = None
+        if WebAdminAPI is not None and callable(getattr(context, "register_web_api", None)):
+            self.web_api = WebAdminAPI(self)
+            self.web_api.register_routes(context)
+            logger.info("[WebAdmin] 管理页面已注册到 AstrBot 内置 WebUI")
+        else:
+            logger.warning("[WebAdmin] 宿主缺少 Plugin Pages 接口，仅启用指令和监控。请升级 AstrBot 后使用管理页面。")
 
     async def terminate(self):
         '''插件被卸载/停用时取消所有后台任务并保存持久化数据'''
+        self._poll_stopping = True
         # 取消主轮询循环和初始化任务，防止重载/禁用后残留多实例并发
         pending = []
         for t in (
             getattr(self, '_poll_loop_task', None),
+            getattr(self, '_rank_loop_task', None),
+            getattr(self, '_rank_delivery_task', None),
             getattr(self, '_init_poll_task', None),
+            getattr(self, '_manual_poll_task', None),
             getattr(self, '_font_pack_task', None),
             getattr(self, '_achievement_blacklist_verify_task', None),
             getattr(self, '_itad_http_client_task', None),

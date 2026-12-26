@@ -185,8 +185,11 @@ class SettingsFrontendWiringTests(unittest.TestCase):
             self.assertIn(f'"{key}"', segment, msg=f"{key} 未按整数提交")
 
     def test_select_values_are_submitted(self):
-        self.assertIn('for(const k of SO)', self.js)
-        self.assertIn('patch[k]=IK.includes(k)?Number(next):next', self.js)
+        # Selects follow the same changed-field path as regular settings.
+        submit = self.js.split("window.saveSet=", 1)[1].split("function applyBridgeContext", 1)[0]
+        self.assertIn("for(const key of SO)", submit)
+        self.assertNotIn("if(SELV[key])continue", submit)
+        self.assertIn("patch[key]=value", submit)
 
     def test_glass_theme_keys_are_exposed_and_localized(self):
         self.assertIn('"image_render_style"', self.js)

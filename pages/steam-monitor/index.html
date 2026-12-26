@@ -16,14 +16,17 @@
       <span>Steam Monitor</span>
     </div>
     <ul class="nav-list">
-      <li class="nav-item active" data-page="dashboard"><span class="mdi mdi-view-dashboard"></span><span>仪表盘</span></li>
-      <li class="nav-item" data-page="gantt"><span class="mdi mdi-chart-timeline"></span><span>甘特图</span></li>
-      <li class="nav-item" data-page="heatmap"><span class="mdi mdi-calendar-month"></span><span>热力图</span></li>
-      <li class="nav-item" data-page="groups"><span class="mdi mdi-account-group"></span><span>群聊管理</span></li>
-      <li class="nav-item" data-page="push"><span class="mdi mdi-bell-ring"></span><span>每日推送</span></li>
-      <li class="nav-item" data-page="qqofficial"><span class="mdi mdi-robot"></span><span>QQ 官方机器人</span></li>
-      <li class="nav-item" data-page="settings"><span class="mdi mdi-cog"></span><span>插件设置</span></li>
-      <li class="nav-item" data-page="test"><span class="mdi mdi-test-tube"></span><span>测试</span></li>
+      <li class="nav-category">监控</li>
+      <li role="button" tabindex="0" class="nav-item active" data-page="dashboard"><span class="mdi mdi-view-dashboard"></span><span>仪表盘</span></li>
+      <li role="button" tabindex="0" class="nav-item" data-page="groups"><span class="mdi mdi-account-group"></span><span>群聊管理</span></li>
+      <li role="button" tabindex="0" class="nav-item" data-page="push"><span class="mdi mdi-bell-ring"></span><span>每日排行榜</span></li>
+      <li class="nav-category">统计</li>
+      <li role="button" tabindex="0" class="nav-item" data-page="gantt"><span class="mdi mdi-chart-timeline"></span><span>游玩时间轴</span></li>
+      <li role="button" tabindex="0" class="nav-item" data-page="heatmap"><span class="mdi mdi-calendar-month"></span><span>活跃热力图</span></li>
+      <li class="nav-category">管理</li>
+      <li role="button" tabindex="0" class="nav-item" data-page="settings"><span class="mdi mdi-cog"></span><span>插件设置</span></li>
+      <li role="button" tabindex="0" class="nav-item" data-page="test"><span class="mdi mdi-test-tube"></span><span>运行诊断</span></li>
+      <li role="button" tabindex="0" class="nav-item" data-page="qqofficial"><span class="mdi mdi-robot"></span><span>QQ 官方机器人</span></li>
     </ul>
   </nav>
   <main id="content">
@@ -52,6 +55,9 @@
 </div>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
 <script src="/api/plugin/page/bridge-sdk.js"></script>
+<script src="./group-draft.js"></script>
+<script src="./management.js"></script>
+<script src="./diagnostics.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>

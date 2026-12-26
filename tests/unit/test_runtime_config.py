@@ -27,8 +27,8 @@ def test_apply_runtime_config_sets_runtime_fields():
 
     assert plugin.API_KEY == "KEY"
     assert plugin.group_steam_ids == {"111": ["s1"]}
-    assert plugin.smart_poll_intervals == [1, 2, 3]
-    assert plugin.config["smart_poll_intervals"] == "1,2,3"
+    assert plugin.smart_poll_intervals == [1, 2, 3, 10, 20, 30]
+    assert plugin.config["smart_poll_intervals"] == "1,2,3,10,20,30"
     assert plugin.rank_push_hour == 9
     assert plugin.rank_push_minute == 15
     assert plugin.config["notify_quiet_hours"] == "0,0"
@@ -57,8 +57,8 @@ def test_apply_hot_update_parses_intervals_and_ints():
 
     ok, msg = apply_hot_update(plugin, "smart_poll_intervals", "2,4,6")
     assert ok is True
-    assert plugin.smart_poll_intervals == [2, 4, 6]
-    assert plugin.config["smart_poll_intervals"] == "2,4,6"
+    assert plugin.smart_poll_intervals == [2, 4, 6, 10, 20, 30]
+    assert plugin.config["smart_poll_intervals"] == "2,4,6,10,20,30"
     assert "已设置" in msg
 
     ok, msg = apply_hot_update(plugin, "fixed_poll_interval", "600")

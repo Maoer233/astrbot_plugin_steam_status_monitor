@@ -36,13 +36,13 @@ class MonitorControlServiceTests(unittest.IsolatedAsyncioTestCase):
         plugin = PluginStub()
         service = MonitorControlService(plugin)
 
-        result = await service.start("111", notify_session="platform:GroupMessage:x_111")
+        result = await service.start("111", notify_session="platform:GroupMessage:0_111")
 
         self.assertTrue(result.ok)
         self.assertEqual("started", result.code)
         self.assertIn("111", plugin.running_groups)
         self.assertTrue(plugin.group_monitor_enabled["111"])
-        self.assertEqual("platform:GroupMessage:x_111", plugin.notify_sessions["111"])
+        self.assertEqual("platform:GroupMessage:0_111", plugin.notify_sessions["111"])
         plugin.session_service.handle.assert_awaited_once()
         kwargs = plugin.session_service.handle.await_args.kwargs
         self.assertTrue(kwargs["skip_push"])
@@ -107,8 +107,8 @@ class MonitorControlServiceTests(unittest.IsolatedAsyncioTestCase):
         plugin = PluginStub()
         service = MonitorControlService(plugin)
 
-        self.assertTrue(service.ensure_running("111", notify_session="sess"))
-        self.assertFalse(service.ensure_running("111", notify_session="sess"))
+        self.assertTrue(service.ensure_running("111", notify_session="bot:GroupMessage:0_111"))
+        self.assertFalse(service.ensure_running("111", notify_session="bot:GroupMessage:0_111"))
         self.assertEqual({"111"}, plugin.running_groups)
         self.assertEqual(1, plugin.notify_saves)
 

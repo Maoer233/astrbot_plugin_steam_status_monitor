@@ -2,14 +2,45 @@
 
 from collections import Counter
 import time
+from datetime import datetime
 
+from ...domain.monitoring.notification_policy import resolve_notification_policy
 from ...shared.logging import logger
-from ...shared.utils.notify_session import group_notification_target, notification_adapter
+from ...shared.utils.notify_session import (
+    group_notification_target, notification_adapter, session_group,
+)
 
 
 TTL_SECONDS = 1800
 PER_SESSION_LIMIT = 100
 GLOBAL_LIMIT = 1000
+QUEUE_KINDS = frozenset(("start", "end", "online", "offline"))
+
+
+def _recipient_group(plugin, target):
+    """实际接收群：会话 UMO 取绑定群号，已归并的稳定目标键取群号段。"""
+    if isinstance(target, (tuple, list)) and len(target) == 2:
+        return str(target[1])
+    return session_group(plugin, target)
+
+
+def _policy(plugin, target, sid, kind):
+    return resolve_notification_policy(
+        getattr(plugin, "config", None), recipient_group_id=_recipient_group(plugin, target),
+        sid=sid, kind=kind, overrides=getattr(plugin, "notification_overrides", None),
+    )
+
+
+def has_enabled_recipient(plugin, group_id, sid, kind):
+    """仅检查类型；下线防抖期间可能跨越静默边界，按实际入队时刻判断静默。"""
+    resolver = getattr(plugin, "_get_notify_sessions", None)
+    if not resolver or not getattr(plugin, "notification_overrides", None):
+        return _policy(plugin, group_id, sid, kind).enabled
+    return any(_policy(plugin, target, sid, kind).enabled for target in resolver(group_id, sid))
+
+
+def target_allows(plugin, target, notification, now):
+    return _policy(plugin, target, notification["sid"], notification["type"]).allows(now)
 
 
 def _get(mapping, key, default=None):
@@ -107,17 +138,24 @@ def _normalise_delivery(plugin, gid, notification):
         # 游戏库的重试经过 JSON，元组会变成列表。
         item["_target_key"] = tuple(item["_target_key"])
         item["_sources"] = tuple(tuple(source) for source in item["_sources"])
-        if current_delivery_session(plugin, item):
+        session = current_delivery_session(plugin, item)
+        if session:
+            # 刷新当前有效会话，供失败记录按会话持久化（不改变稳定目标键）。
+            item["_target_session"] = session
             yield gid, item
         return
 
     legacy_session = item.pop("_target_session", None)
     legacy_target = target_for_session(plugin, legacy_session, gid) if legacy_session else None
-    for target, source, _ in notification_routes(plugin, gid, item.get("sid")):
+    for target, source, session in notification_routes(plugin, gid, item.get("sid")):
         if legacy_session and target != legacy_target:
             continue
+        extra = {}
+        if legacy_session is None or legacy_session == session:
+            # 新鲜事件记录实际会话；旧别名/已换绑的原始 UMO 不回写，继续只认稳定键。
+            extra["_target_session"] = session
         # 队列外层保留群桶以兼容现有监控清理；身份、容量和投递均用稳定键。
-        yield source[1], dict(item, _target_key=target, _sources=(source,))
+        yield source[1], dict(item, _target_key=target, _sources=(source,), **extra)
 
 
 def merge_sources(kept, other):
@@ -165,6 +203,7 @@ def queue_order(item):
 
 def trim_notifications(plugin, now=None):
     now = time.time() if now is None else now
+    local_time = datetime.fromtimestamp(now)
     queue = plugin._pending_end_notifications
     if not queue:
         return 0
@@ -184,8 +223,14 @@ def trim_notifications(plugin, now=None):
                    for gid, items in fresh.items() for item in items}
     else:
         records = delivery_records(plugin, fresh)
+        # 在容量、去重和重试之前消费被屏蔽的目标，避免静默结束后补发。
+        records = {
+            key: record for key, record in records.items()
+            if record[1].get("type") not in QUEUE_KINDS
+            or target_allows(plugin, record[1]["_target_key"], record[1], local_time)
+        }
     active = getattr(plugin, "_active_notification_flush", {})
-    counts = Counter(item["_target_key"] for _, item in active.values())
+    counts = Counter(item.get("_target_key", bucket) for bucket, item in active.values())
     kept = []
     dropped = 0
     # 保留最新，向发送端交付时仍从最早开始。重试复用原时间和顺序号。

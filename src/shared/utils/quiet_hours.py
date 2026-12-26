@@ -18,8 +18,8 @@ from datetime import datetime
 DEFAULT_QUIET_HOURS = "0,0"
 
 
-def parse_quiet_hours(raw):
-    """把配置解析成 ``(start, end)``；关闭或非法时返回 ``None``。"""
+def parse_hour_pair(raw):
+    """解析合法整点对，保留相同起止小时以区分显式关闭和无效覆盖。"""
     if raw is None:
         return None
     if isinstance(raw, (list, tuple)):
@@ -41,9 +41,13 @@ def parse_quiet_hours(raw):
         return None
     if not (0 <= start <= 23 and 0 <= end <= 23):
         return None
-    if start == end:
-        return None
     return start, end
+
+
+def parse_quiet_hours(raw):
+    """把配置解析成 ``(start, end)``；关闭或非法时返回 ``None``。"""
+    pair = parse_hour_pair(raw)
+    return pair if pair and pair[0] != pair[1] else None
 
 
 def hour_in_window(start, end, hour):
