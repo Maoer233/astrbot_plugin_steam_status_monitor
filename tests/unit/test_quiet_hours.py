@@ -79,6 +79,8 @@ class QuietHoursParseTests(unittest.TestCase):
 class _NotifyPlugin(NotificationTrackingMixin):
     def __init__(self, quiet="0,0"):
         self.config = {
+            "enable_user_online_notify": True,
+            "enable_user_offline_notify": True,
             "notify_send_text": True,
             "notify_send_image": False,
             "notify_quiet_hours": quiet,
@@ -143,7 +145,7 @@ class QuietNotificationGateTests(unittest.IsolatedAsyncioTestCase):
 
 # ---------- 闸门 2：成就 ----------
 
-class _AchievementPlugin(AchievementTrackingMixin):
+class _AchievementPlugin(NotificationTrackingMixin, AchievementTrackingMixin):
     def __init__(self, quiet="0,0"):
         self.config = {
             "notify_send_text": True,

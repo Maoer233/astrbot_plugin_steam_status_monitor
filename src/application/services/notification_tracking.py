@@ -14,18 +14,22 @@ from .notification_queue import (
     _token,
     current_delivery_session,
     delivery_records,
+    enqueue_notifications,
     notification_event_key,
-    notification_routes,
     queue_order,
     target_for_session,
     trim_notifications,
 )
 from ...domain.monitoring.game_filter import should_skip_game
+from ...domain.monitoring.notification_policy import resolve_notification_policy
 from ...shared.config_policy import config_bool, presence_channels, resolve_render_style
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
-from ...shared.utils.notify_session import group_transport_block_reason, notification_adapter
-from ...shared.utils.quiet_hours import in_quiet_hours
+from ...shared.utils.notify_session import (
+    delivery_block_reason, group_transport_block_reason, notification_adapter,
+    send_group_message, session_group,
+)
+from ...shared.utils.quiet_hours import hour_in_window, in_quiet_hours
 from ...presentation.formatters.status import format_play_duration
 from ...presentation.renderers.game_start import render_game_start
 from ...presentation.renderers.game_end import render_game_end
@@ -40,12 +44,11 @@ RENDER_CONCURRENCY = 4
 BATCH_SIZE = 5
 _PRESENCE = {"online", "offline"}
 _OWNED = {"owned", "owned_batch"}
-_DIRECTIONS = {
-    "start": "enable_game_start_notify",
-    "end": "enable_game_end_notify",
-    "online": "enable_user_online_notify",
-    "offline": "enable_user_offline_notify",
-}
+_POLICY_KINDS = frozenset((*_PRESENCE, *_OWNED, "start", "end"))
+_POLICY_SWITCHES = (
+    "enable_game_start_notify", "enable_game_end_notify",
+    "enable_user_online_notify", "enable_user_offline_notify", "enable_owned_games_notify",
+)
 
 
 class _Outcome(Enum):
@@ -157,6 +160,56 @@ def _delivery_batches(keys, records):
         offset = end
 
 
+def _legacy_notification_packets(plugin, group_id, notifications):
+    """旧式/裸队列项尚未归并稳定目标键时，按来源群的当前路由展开为逐会话副本。"""
+    resolver = getattr(plugin, "_get_notify_sessions", None)
+    packets = []
+    for notification in notifications:
+        if "_target_key" in notification:
+            packets.append(dict(notification))
+            continue
+        targets = resolver(group_id, notification.get("sid")) if callable(resolver) else [str(group_id)]
+        if notification.get("_target_session") is not None:
+            targets = [target for target in targets if target == notification["_target_session"]]
+        for target in dict.fromkeys(targets):
+            packets.append(dict(notification, _target_session=target))
+    return packets
+
+
+async def _flush_legacy_notifications(plugin, pending):
+    """不带稳定目标键的旧式队列（含外部最小桩）：逐群交给直发入口并原样回填失败项。"""
+    groups = list(pending.items())
+    plugin._pending_end_notifications = {}
+    plugin._active_notification_flush = {}
+    enabled = getattr(plugin, "group_monitor_enabled", {}) or {}
+    key_fn = getattr(plugin, "_notification_event_key", None)
+    try:
+        for index, (group_id, notifications) in enumerate(groups):
+            if not enabled.get(str(group_id), True):
+                continue
+            packets = _legacy_notification_packets(plugin, group_id, notifications)
+            if not packets:
+                continue
+            try:
+                failed = await plugin._send_merged_notification(group_id, packets)
+            except BaseException:
+                sent = getattr(plugin, "_sent_notification_events", None) or {}
+                for rest_group, rest in groups[index:]:
+                    base = packets if rest_group == group_id else _legacy_notification_packets(plugin, rest_group, rest)
+                    unsent = [
+                        item for item in base
+                        if key_fn is None or item.get("_target_session") is None
+                        or key_fn(item, item["_target_session"]) not in sent
+                    ]
+                    if unsent:
+                        enqueue_notifications(plugin, rest_group, unsent)
+                raise
+            if failed:
+                enqueue_notifications(plugin, group_id, failed)
+    finally:
+        plugin._active_notification_flush = {}
+
+
 class NotificationTrackingMixin:
     """按稳定目标编排渲染、发送和独立结算。"""
 
@@ -166,12 +219,29 @@ class NotificationTrackingMixin:
         return getter() if callable(getter) else 4
 
     def _get_notify_sessions(self, group_id, sid):
-        sessions = {}
-        for target, _, session in notification_routes(self, group_id, sid):
-            adapter = notification_adapter(getattr(self, "context", None), session)
-            if not group_transport_block_reason(adapter, target[1]):
-                sessions.setdefault(target, session)
-        return list(sessions.values())
+        def lookup(table, key):
+            # Legacy in-memory tables may still contain integer keys.
+            text = str(key)
+            if text in table:
+                return table[text]
+            if text.isascii() and text.isdigit() and len(text) <= 20 and not text.startswith("0"):
+                return table.get(int(text))
+            return None
+
+        bindings = getattr(self, "notify_sessions", {}) or {}
+        enabled = getattr(self, "group_monitor_enabled", {}) or {}
+        routes = lookup(getattr(self, "push_groups", {}) or {}, sid) or ()
+        result = {}
+        for target in (group_id, *routes):
+            gid = str(target)
+            session = lookup(bindings, gid)
+            monitor_state = lookup(enabled, gid)
+            if not session or (monitor_state is not None and not monitor_state):
+                continue
+            # 只接受确实绑定到该群、且当前 SDK 可安全发送的会话；错绑与截断 OpenID 丢弃。
+            if not delivery_block_reason(self, session, gid):
+                result[session] = None
+        return list(result)
 
     def _render_input_key(self, item, style):
         # 只取影响像素的输入，避免群快照附带字段阻止单飞，也不把路由元数据当成素材。
@@ -280,20 +350,59 @@ class NotificationTrackingMixin:
         if success:
             self._sent_notification_events[key] = time.monotonic()
 
+    @staticmethod
+    def _policy_config(config):
+        # 旧配置可能把开关存成字符串（如 "off"），先按共享规则归一为布尔再交给策略解析。
+        try:
+            normalized = dict(config)
+        except (TypeError, ValueError):
+            return {}
+        for key in _POLICY_SWITCHES:
+            if key in normalized:
+                normalized[key] = config_bool(normalized, key)
+        return normalized
+
+    def _recipient_block_reason(self, item, session, *, config, global_quiet, now):
+        """按实际接收群与该群玩家解析播报类型开关和静默时段（缺省继承全局）。"""
+        kind = item.get("type")
+        if kind not in _POLICY_KINDS:
+            return "quiet_hours" if global_quiet else None
+        recipient = resolve_notification_policy(
+            self._policy_config(config), recipient_group_id=session_group(self, session),
+            sid=item.get("sid"), kind=kind, overrides=getattr(self, "notification_overrides", None),
+        )
+        if not recipient.enabled:
+            return "direction_disabled"
+        if recipient.quiet_source == "global":
+            quiet = global_quiet
+        else:
+            quiet = recipient.quiet_hours is not None and hour_in_window(
+                recipient.quiet_hours[0], recipient.quiet_hours[1], now.hour,
+            )
+        return "quiet_hours" if quiet else None
+
     def _policy(self, item, *, managed):
         config = getattr(self, "config", None) or {}
         kind = item.get("type")
         if managed and time.time() - item["_enqueued_at"] >= TTL_SECONDS:
             return None, "ttl_expired"
-        if in_quiet_hours(config):
-            return None, "quiet_hours"
-        if kind in _DIRECTIONS and not config_bool(config, _DIRECTIONS[kind]):
-            return None, "direction_disabled"
-        if kind in ("start", "end") and should_skip_game(config, item.get("gameid")):
-            return None, "game_filtered"
         session = current_delivery_session(self, item)
         if not session:
             return None, "route_removed"
+        global_quiet = in_quiet_hours(config)
+        overrides = getattr(self, "notification_overrides", None)
+        if kind in _OWNED and not overrides and "enable_owned_games_notify" not in config:
+            # 旧调用方未声明游戏库播报开关也无偏好：沿用仅全局静默与通道开关的历史语义。
+            if global_quiet:
+                return None, "quiet_hours"
+        else:
+            reason = self._recipient_block_reason(
+                item, session, config=config, global_quiet=global_quiet, now=datetime.now(),
+            )
+            if reason:
+                return None, reason
+        if kind in ("start", "end") and should_skip_game(config, item.get("gameid")):
+            return None, "game_filtered"
         adapter = notification_adapter(getattr(self, "context", None), session)
         blocked = group_transport_block_reason(adapter, item["_target_key"][1])
         if blocked:
@@ -518,8 +627,9 @@ class NotificationTrackingMixin:
             chain = MessageChain([component for key in included for component in plan[key][0]])
             try:
                 # 不启动额外发送子任务：最后一次检查后在同一协程进入 SDK。
+                # 经统一发送入口记录 _last_delivery，并在进入 SDK 前再次拦截不受支持的会话。
                 async with asyncio.timeout(SEND_TIMEOUT):
-                    response = await self.context.send_message(session, chain)
+                    response = await send_group_message(self, session, chain)
                 # AstrBot 4.29.4 返回是否匹配实例的 bool；旧版/适配封装可正常返回 None。
                 if response is False:
                     logger.warning("通知 SDK 未接受发送 (target=%s)", included[0][0])
@@ -574,7 +684,10 @@ class NotificationTrackingMixin:
 
     async def _send_merged_notification(self, group_id, notifications):
         """单群直调：游戏库自己持久化失败目标，不套普通队列的 TTL/退避。"""
-        if not notifications or in_quiet_hours(getattr(self, "config", None) or {}):
+        if not notifications:
+            return []
+        # 全局静默且没有任何按群/玩家偏好可覆盖时直接消费；否则逐目标按实际接收群策略判定。
+        if in_quiet_hours(getattr(self, "config", None) or {}) and not getattr(self, "notification_overrides", None):
             return []
         remaining = delivery_records(self, {str(group_id): notifications})
         await self._deliver_records(remaining, managed=False)
@@ -588,6 +701,11 @@ class NotificationTrackingMixin:
             trim_notifications(self)
             pending = self._pending_end_notifications
             if not pending:
+                return
+            if not hasattr(self, "_deliver_records") or any(
+                "_target_key" not in item for items in pending.values() for item in items
+            ):
+                await _flush_legacy_notifications(self, pending)
                 return
             remaining = {notification_event_key(item, item["_target_key"]): (gid, item)
                          for gid, items in pending.items() for item in items if "_target_key" in item}

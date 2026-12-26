@@ -97,6 +97,22 @@ class PresenceTransitionTests(unittest.TestCase):
                 self.assertIsNone(is_online({"personastate": value}))
                 self.assertIsNone(presence_transition({"personastate": 1}, {"personastate": value}))
 
+    def test_invisible_gaming_then_online_is_no_change(self):
+        self.assertIsNone(presence_transition({"personastate": 0, "gameid": "730"}, {"personastate": 1}))
+
+    def test_zero_gameid_transition_counts_as_offline(self):
+        self.assertEqual(
+            "offline",
+            presence_transition(
+                {"personastate": 1, "gameid": 0}, {"personastate": 0, "gameid": 0}
+            ).kind,
+        )
+        self.assertIsNone(
+            presence_transition(
+                {"personastate": 1, "gameid": 0}, {"personastate": 1, "gameid": 0}
+            )
+        )
+
 
 class PresenceNotifyTests(unittest.IsolatedAsyncioTestCase):
     def new_plugin(self):
@@ -278,6 +294,84 @@ class PresenceNotifyTests(unittest.IsolatedAsyncioTestCase):
         await plugin.observe({"personastate": 1}, 1200)
         plugin._save_presence_state.assert_called_once()
         self.assertFalse(plugin._pending_end_notifications)
+
+    async def test_direct_recheck_within_window_keeps_pending_and_clamps_poll(self):
+        # 兼容直调路径（check_status_change 不带 observed_at）仍做 60 秒复查钳制。
+        plugin = self.new_plugin()
+        plugin.group_last_states["g1"]["s1"] = {"personastate": 1}
+        clock = "src.application.services.status_change_tracking.time.time"
+        with patch(clock, return_value=1000):
+            await plugin.check_status_change(
+                "g1", single_sid="s1", status_override={"personastate": 0, "name": "P"}
+            )
+        with patch(clock, return_value=1100):
+            await plugin.check_status_change(
+                "g1", single_sid="s1", status_override={"personastate": 0, "name": "P"}
+            )
+        self.assertIn("s1", plugin._presence_pending_offline)
+        self.assertLessEqual(plugin.next_poll_time["g1"]["s1"], 1100 + 60)
+        self.assertNotIn("g1", plugin._pending_end_notifications)
+
+    async def test_settle_before_deadline_does_not_push(self):
+        plugin = await self._check({"personastate": 0, "name": "P"}, {"personastate": 1})
+        plugin._settle_pending_offline_presence(1700 + 179)
+        self.assertNotIn("g1", plugin._pending_end_notifications)
+        self.assertIn("s1", plugin._presence_pending_offline)
+
+    async def test_settle_defers_stale_observation(self):
+        plugin = await self._check({"personastate": 0, "name": "P"}, {"personastate": 1})
+        plugin._settle_pending_offline_presence(1700 + 180)
+        # 最后一次离线观测已过期（>75s）：保留待定，等待下一轮新鲜快照。
+        self.assertIn("s1", plugin._presence_pending_offline)
+        self.assertNotIn("g1", plugin._pending_end_notifications)
+
+    async def test_settle_enqueues_for_every_monitoring_group(self):
+        plugin = self.new_plugin()
+        plugin.group_steam_ids = {"g1": ["s1"], "g2": ["s1"]}
+        plugin.running_groups = {"g1", "g2"}
+        await plugin.observe({"personastate": 1}, 1500, skip_push=True)
+        await plugin.observe({"personastate": 0}, 1700)
+        await plugin.observe({"personastate": 0}, 1820)
+        plugin.group_monitor_enabled = {"g1": True, "g2": False}
+        plugin._settle_pending_offline_presence(1880)
+        self.assertEqual(["offline"], [n["type"] for n in plugin._pending_end_notifications["g1"]])
+        self.assertNotIn("g2", plugin._pending_end_notifications)
+
+    async def test_multi_group_offline_merge_preserves_earliest_window(self):
+        plugin = self.new_plugin()
+        plugin.group_steam_ids = {"g1": ["s1"], "g2": ["s1"]}
+        plugin.running_groups = {"g1", "g2"}
+        await plugin.observe({"personastate": 1}, 900, skip_push=True)
+        await plugin.observe({"personastate": 0, "name": "P"}, 1000)
+        await plugin.observe({"personastate": 0, "name": "P"}, 1060)
+        pending = plugin._presence_pending_offline["s1"]
+        self.assertEqual(1000, pending["detected_at"])
+        self.assertEqual(1180, pending["deadline"])
+        self.assertAlmostEqual(1.67, pending["online_minutes"], places=2)
+        self.assertEqual(1060, pending["last_seen_offline_at"])
+
+    async def test_skip_push_offline_keeps_pending_after_restart(self):
+        plugin = self.new_plugin()
+        plugin.group_steam_ids = {"g1": ["s1"], "g2": ["s1"]}
+        plugin.running_groups = {"g1", "g2"}
+        plugin.group_last_states = {
+            "g1": {"s1": {"personastate": 0}},
+            "g2": {"s1": {"personastate": 1}},
+        }
+        plugin._presence_pending_offline["s1"] = {
+            "detected_at": 900,
+            "deadline": 1080,
+            "last_seen_offline_at": 900,
+            "online_since": 800,
+            "online_minutes": 1.67,
+            "name": "P",
+        }
+        await plugin.observe({"personastate": 0, "name": "P"}, 1000, skip_push=True)
+        pending = plugin._presence_pending_offline["s1"]
+        self.assertEqual(1080, pending["deadline"])
+        self.assertAlmostEqual(1.67, pending["online_minutes"], places=2)
+        self.assertEqual(1000, pending["last_seen_offline_at"])
+        self.assertNotIn("g2", plugin._pending_end_notifications)
 
 
 class PresenceSendTests(unittest.IsolatedAsyncioTestCase):

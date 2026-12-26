@@ -1,7 +1,35 @@
+import ast
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from src.application.services.notification_tracking import NotificationTrackingMixin
+from src.shared.utils.notify_session import delivery_block_reason
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+IMPLEMENTATION_PATH = (
+    PROJECT_ROOT / "src/application/services/notification_tracking.py"
+)
+
+
+def load_get_notify_sessions():
+    """AST 抽取合并后的路由实现，供不导入 astrbot 的策略测试复用。"""
+    tree = ast.parse(IMPLEMENTATION_PATH.read_text(encoding="utf-8"))
+    plugin_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "NotificationTrackingMixin"
+    )
+    method = next(
+        node
+        for node in plugin_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_get_notify_sessions"
+    )
+    module = ast.Module(body=[method], type_ignores=[])
+    namespace = {"delivery_block_reason": delivery_block_reason}
+    exec(compile(ast.fix_missing_locations(module), str(IMPLEMENTATION_PATH), "exec"), namespace)
+    return namespace["_get_notify_sessions"]
 
 
 class NotificationRoutingTests(unittest.TestCase):

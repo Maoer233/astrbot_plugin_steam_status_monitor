@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -40,6 +41,11 @@ class FakePlugin(NotificationTrackingMixin):
         return [call.args for call in self.context.send_message.await_args_list]
 
     @property
+    def sent(self):
+        """PR74 的直发夹具叫 sent；合并后的 main 夹具叫 messages，二者等价。"""
+        return self.messages
+
+    @property
     def pending(self):
         return [item for items in self._pending_end_notifications.values() for item in items]
 
@@ -50,6 +56,19 @@ def start(index, **kwargs):
 
 def online(index, **kwargs):
     return dict(dict(type="online", name=f"p{index}", sid="sid", event_time=index), **kwargs)
+
+
+def notifications(count):
+    """PR74 直发用例使用的同 SID 连续开局通知。"""
+    return [dict(type="start", name="player", game="game", sid="sid", gameid="1", start_time=i)
+            for i in range(count)]
+
+
+def plugin():
+    """PR74 直发夹具：默认只绑定 "123" 群，保留 main 的真实 NotificationTrackingMixin。"""
+    p = FakePlugin()
+    p.notify_sessions = {"123": "test:GroupMessage:123"}
+    return p
 
 
 def clock_for(monkeypatch):
@@ -507,3 +526,80 @@ async def test_pair_across_batches_rechecks_policy_and_keeps_transport_order():
         line[line.index("【"):line.index("】") + 1] for batch in texts(plugin) for line in batch
     ]
     assert not plugin.pending
+
+
+class DirectDeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    """PR74 直发（managed=False）恢复用例，适配 main 的稳定目标键与批量投递。"""
+
+    async def test_large_direct_backlog_is_batched(self):
+        p = plugin()
+        self.assertEqual([], await p._send_merged_notification("123", notifications(243)))
+        self.assertEqual(49, len(p.sent))
+        self.assertTrue(all(len(chain.chain) <= 5 for _, chain in p.sent))
+
+    async def test_direct_only_failed_and_unsent_batches_retry(self):
+        p = plugin()
+        calls = []
+
+        async def send(session, chain):
+            calls.append(chain)
+            if len(calls) == 2:
+                raise RuntimeError("offline")
+
+        p.context.send_message.side_effect = send
+        failed = await p._send_merged_notification("123", notifications(12))
+        self.assertEqual(2, len(calls))
+        self.assertEqual(list(range(5, 12)), [n["start_time"] for n in failed])
+        self.assertFalse(p._inflight_notification_events)
+
+    async def test_direct_partial_render_failure_is_not_acknowledged(self):
+        p = plugin()
+        p.config = {"notify_send_image": True, "notify_send_text": False}
+        rendered = []
+
+        async def render(item, *, style=None):
+            rendered.append(item["start_time"])
+            return None if item["start_time"] == 1 else b"image"
+
+        p._render_notification_image = render
+        failed = await p._send_merged_notification("123", notifications(12))
+        self.assertEqual([1], [n["start_time"] for n in failed])
+        self.assertEqual(set(range(12)), set(rendered))
+        # 同批其余图片照常交付，失败项不被确认，下一批也不被它阻塞。
+        self.assertEqual(4, len(p.sent[0][1].chain))
+        self.assertEqual(3, len(p.sent))
+        self.assertFalse(p._inflight_notification_events)
+
+    async def test_direct_target_results_are_independent(self):
+        p = plugin()
+        p.push_groups = {"sid": ["456"]}
+        p.notify_sessions["456"] = "test:GroupMessage:456"
+
+        async def send(session, chain):
+            if session.endswith("456"):
+                raise RuntimeError("offline")
+
+        p.context.send_message.side_effect = send
+        failed = await p._send_merged_notification("123", notifications(7))
+        self.assertEqual(7, len(failed))
+        self.assertTrue(all(n["_target_session"].endswith("456") for n in failed))
+
+    async def test_cancel_restores_all_raw_pending_groups_and_releases_inflight(self):
+        p = plugin()
+        p.notify_sessions["456"] = "test:GroupMessage:456"
+        entered = asyncio.Event()
+
+        async def send(session, chain):
+            entered.set()
+            await asyncio.Event().wait()
+
+        p.context.send_message.side_effect = send
+        p._pending_end_notifications = {"123": notifications(7), "456": notifications(2)}
+        task = asyncio.create_task(p._flush_pending_end_notifications())
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(7, len(p._pending_end_notifications["123"]))
+        self.assertEqual(2, len(p._pending_end_notifications["456"]))
+        self.assertFalse(p._inflight_notification_events)

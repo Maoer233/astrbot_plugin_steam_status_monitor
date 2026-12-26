@@ -3,6 +3,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 import time
 
 from ...shared.logging import logger
+from .monitor_groups import MonitorGroups
 
 
 class RankingService:
@@ -222,17 +223,5 @@ class RankingService:
             return []
 
     def target_sids(self, group_id: Optional[str] = None) -> set:
-        plugin = self._plugin
-        groups = getattr(plugin, "group_steam_ids", {}) or {}
-        if group_id:
-            direct = groups.get(group_id, [])
-            push_ids = [
-                sid
-                for sid, targets in (getattr(plugin, "push_groups", {}) or {}).items()
-                if group_id in {str(target) for target in targets}
-            ]
-            return set(direct) | set(push_ids)
-        sids = set()
-        for group_ids in groups.values():
-            sids.update(group_ids)
-        return sids
+        view = MonitorGroups(self._plugin)
+        return view.allowed_sids(group_id) if group_id else set(view.primary)

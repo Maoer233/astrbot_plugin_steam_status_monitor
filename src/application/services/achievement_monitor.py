@@ -11,6 +11,7 @@ from ...shared.fonts import load_truetype
 from ...shared.render_images import MAX_SOURCE_BYTES, decode_image, encode_png, require_target_size
 from ...shared.render_worker import RenderBusyError, run_render
 from ...shared.logging import logger
+from ...infrastructure.clients.steam import pooled_get
 from ...shared.network import aiohttp_connector, httpx_client_kwargs
 from ...infrastructure.persistence.achievement_blacklist_store import (
     REASON_NO_STATS,
@@ -175,6 +176,9 @@ class AchievementMonitor:
         except Exception as e:
             print(f"保存成就缓存失败: {e}")
     
+    async def _request(self, client, url, params):
+        return await pooled_get(getattr(self, "key_owner", None), client, url, params, "achievement")
+
     async def get_player_achievements(self, api_key: str, group_id: str, steamid: str, appid: int, game_name: str = "") -> Optional[Set[str]]:
         """
         获取指定玩家在指定游戏中的已解锁成就 apiname 集合。
@@ -200,7 +204,9 @@ class AchievementMonitor:
             for attempt in range(3):
                 try:
                     async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
-                        response = await client.get(url, params=params)
+                        response = await self._request(client, url, params)
+                        if response is None:
+                            return None
                         status = response.status_code
                         if status == 200:
                             data = response.json()
@@ -236,7 +242,7 @@ class AchievementMonitor:
                             # 5xx / 429 等网络类错误：不拉黑，按正常轮询重试
                             logger.warning(f"[成就获取] appid={appid} HTTP {status} (第{attempt+1}次, lang={lang})")
                 except Exception as e:
-                    logger.warning(f"[成就获取] appid={appid} 请求异常: {e} (第{attempt+1}次, lang={lang})")
+                    logger.warning(f"[成就获取] appid={appid} 请求异常: {type(e).__name__} (第{attempt+1}次, lang={lang})")
         if saw_no_stats:
             name = game_name or self.blacklist_store.name_of(appid)
             added = self.add_to_blacklist(
@@ -266,11 +272,13 @@ class AchievementMonitor:
         url_stats = f"{self.steam_api_base}/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={appid}"
         details = {}
         for try_lang in lang_list:
-            url = f"{self.steam_api_base}/ISteamUserStats/GetSchemaForGame/v2/?appid={appid}&key={api_key}&l={try_lang}"
+            url = f"{self.steam_api_base}/ISteamUserStats/GetSchemaForGame/v2/"
             try:
                 async with httpx.AsyncClient(timeout=15, **httpx_client_kwargs(self.proxy)) as client:
                     # 成就元数据
-                    resp = await client.get(url)
+                    resp = await self._request(client, url, {"appid": appid, "key": api_key, "l": try_lang})
+                    if resp is None:
+                        return {}
                     if resp.status_code == 400:
                         print(f"获取成就schema失败: HTTP 400，通常为appid错误或该游戏无成就，appid={appid}，尝试降级用GetPlayerAchievements")
                         if not api_key or not steamid:
@@ -284,10 +292,12 @@ class AchievementMonitor:
                                 "appid": appid,
                                 "l": lang2
                             }
-                            resp2 = await client.get(
+                            resp2 = await self._request(client,
                                 f"{self.steam_api_base}/ISteamUserStats/GetPlayerAchievements/v1/",
                                 params=params,
                             )
+                            if resp2 is None:
+                                return {}
                             if resp2.status_code == 200:
                                 try:
                                     data = resp2.json()
@@ -357,7 +367,7 @@ class AchievementMonitor:
                     if any(a.get("description") for a in achievements.values()):
                         break
             except Exception as e:
-                print(f"获取成就详细信息异常: {e}")
+                print(f"获取成就详细信息异常: {type(e).__name__}")
         # 获取成功后写入缓存
         self.details_cache[cache_key] = details
         return details

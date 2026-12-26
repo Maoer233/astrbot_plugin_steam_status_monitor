@@ -8,6 +8,16 @@
 
 本插件是专为AstrBot设计的插件，用于定时轮询 Steam Web API，监控指定玩家的在线/离线/游戏状态变更，并在状态变化时推送通知。支持多 SteamID 监控，自动记录游玩日志，支持群聊分组，数据持久化，支持丰富指令。
 
+## 快速开始
+
+1. 在 **插件设置** 填写 Steam Web API Key。多个 Key 用逗号分隔，留空保留已有值。没有 Plugin Pages 的旧版 AstrBot 可在宿主插件配置中设置，并通过群聊指令使用监控。
+2. 在 **群聊管理 → 添加监控** 选群，粘贴 SteamID64 或个人资料链接，点「暂存添加」，核对玩家和目标群后提交。同一玩家只轮询一次，其他群接收分发。
+3. 只想统计时长时，在 **群聊管理 → 通知偏好** 关闭相应播报，不要暂停主群监控。未收到预期通知时，先查「运行诊断」和「监控健康检查」。
+
+**升级前请备份配置和插件数据目录。** 从 [Shell 版](https://github.com/1592363624/astrbot_plugin_steam_status_monitor_shell) 迁移时，先停用旧插件并保留其配置与数据，勿同时运行两个版本。关系快照不含完整历史，不能替代原目录备份。
+
+[迁移、批量编辑、备份恢复与投递排查指南](docs/monitor-management.md) · [开发与验证文档](docs/README.md)
+
 ## 功能特性
 - 支持定时轮询多个 SteamID 的状态，分群管理，每个群聊可独立配置监控玩家
 - 检测玩家上线、下线、开始/切换/退出游戏等状态变更，自动推送游戏启动/关闭提醒
@@ -19,9 +29,10 @@
 - 游戏时长排行榜：支持  本群排行和  所有群排行，可按数字天数查询
 - 智能轮询 + 固定轮询双模式可切换，默认为1-30分钟查询一次状态，取决于steam的上次在线时间
 - 持久化记录玩家游玩日志，重启bot后状态不会丢失
-- **批量查询优化**：采用 Steam 官方批量接口（单次最多 100 个 ID），大幅降低 API 调用次数，从根本上避免触发 Steam 限流（HTTP 429 / x-eresult: 84）
+- **批量查询优化**：每批最多查询 100 个 SteamID，主群与分发群共享状态轮询，减少重复请求；仍受 Steam 限流约束。
 - **多种 ID 输入格式**：`addid` 现支持 SteamID64、个人资料链接、自定义 vanity URL、`s.team` 短链、8 位好友码等多种格式
 - **通知开关精细化**：可独立控制游戏结束通知、成就推送、以及图片/文本推送方式
+- **通知偏好**：按接收群和玩家设置播报类型及静默时段，图文发送方式仍由全局配置控制。
 - **全局图片主题**：默认 `glass`（毛玻璃极光），支持切换到 `classic`（经典原版）。上下线图只在 `glass` 下可用。
 - **结束卡长名**：长游戏名按开始卡同一套策略拉长画布并换行，不再截断
 - **无效会话过滤**：跳过空群号 / `GroupMessage:0_` 等无法投递的 QQ 会话；QQ 官方机器人群 OpenID 可作为监控键和推送目标
@@ -62,11 +73,16 @@
 ## 配置项说明
 | 配置项 | 说明 | 默认值 |
 |-------|------|-------|
-| `steam_api_key` | Steam Web API Key | — |
+| `steam_api_key` | Steam Web API Key，多个用逗号分隔 | — |
+| `steam_group_mapping` | 群聊管理 → 高级导入，每行 SteamID64 加竖线和目标群或会话；移出清单不会停止监控 | [] |
+| `rank_push_hour` | 每日排行榜推送小时，整数 0–23，保存后立即生效 | 8 |
+| `rank_push_minute` | 每日排行榜推送分钟，整数 0–59，保存后立即生效 | 30 |
+| `enable_failure_blacklist` | 成就当天累计失败十次后自动拉黑，不影响明确无统计的游戏及手动操作 | true（迁移时沿用 Shell 设置） |
 | `sgdb_api_key` | SteamGridDB API Key（用于封面图） | — |
+| `poll_alert_session` | 连续轮询失败提醒，仅在宿主插件配置中填写 `平台实例ID:FriendMessage:管理员ID` | 空（仅日志） |
 | `fixed_poll_interval` | 固定轮询间隔（秒），为 0 时使用智能轮询 | 0 |
 | `smart_poll_intervals` | 智能轮询各状态间隔（分钟，逗号分隔） | `1,3,5,10,20,30` |
-| `retry_times` | Steam API 请求重试次数 | 3 |
+| `retry_times` | 状态查询每批默认尝试次数上限，包含首次请求；轮换 Key 不增加上限 | 3 |
 | `max_group_size` | 单群最大监控人数 | 20 |
 | `game_filter_mode` | 游戏过滤模式（全部游戏/白名单/黑名单，修改后立即生效） | 全部游戏 |
 | `game_filter_ids` | 过滤 AppID 列表（逗号分隔，修改后立即生效） | 空 |
@@ -75,7 +91,7 @@
 | `image_render_style` | 全局图片主题：`glass`（毛玻璃极光）或 `classic`（经典原版）；旧配置缺键时也使用 `glass` | `glass` |
 | `enable_steam_style` | 仅 `classic` 列表生效：`true` 使用 Steam 好友列表，`false` 使用原 V3 卡片；`glass` 列表不受此项影响 | false |
 | `enable_game_end_notify` | 游戏结束通知开关 | true |
-| `enable_game_start_notify` | 游戏开始通知开关（关闭后仅记录时长） | true |
+| `enable_game_start_notify` | 游戏开始通知的全局默认开关，不影响时长记录 | true |
 | `enable_network_fluctuation_notify` | 网络波动通知开关（纯文本） | true |
 | `enable_user_online_notify` | 用户上线通知方向开关，受轮询间隔影响 | false |
 | `enable_user_offline_notify` | 用户下线通知方向开关，附本次在线时长（已知时）；至少 180 秒防抖 | false |
@@ -88,7 +104,7 @@
 | `font_download_enabled` | 启动后自动下载 CJK 字体包 | true |
 | `font_pack_url` | 自定义字体包 URL（须 https，仍按清单校验） | 空 |
 | `font_download_timeout_sec` | 字体包下载超时（秒） | 600 |
-| `enable_owned_games_notify` | 游戏库新入库播报开关（首次同步只建基线不播报） | false |
+| `enable_owned_games_notify` | 游戏库新入库播报的全局默认开关（首次同步只建基线不播报） | false |
 | `owned_games_poll_interval` | 游戏库轮询间隔（秒，最小 600） | 1800 |
 | `owned_games_include_free` | 游戏库是否包含玩过的免费游戏 | true |
 | `owned_games_max_per_notify` | 单轮最多渲染卡片数（1-20，超出仅文本列出，仅详细模式生效） | 5 |
@@ -103,13 +119,13 @@
 
 > 上线和下线推送默认各自关闭。启用对应方向后，`glass` 根据图片偏好和全局图文开关发送图文、仅图、仅文或不发送；`classic` 不发上下线图，仅在全局允许发文字时推送。静默时段仍不推送。
 >
-> 离线确认窗至少 180 秒，窗内重新上线不发离线通知；还需等到窗口到期后的有效离线观测，不保证在第 180 秒准时推送。
+> 离线确认窗至少 180 秒，窗内重新上线不发离线通知；还需等到窗口到期后的有效离线观测，不保证在第 180 秒准时推送。同一玩家按 SteamID 共享离线确认窗口，是否播报由各接收群分别判断；上线检测受轮询间隔影响，通常有 3–30 分钟延迟。
 >
 > 带「修改后重启AstrBot生效」标注的配置项需重启后生效。
 
 ## 注意事项
 - 获取速度与是否成功获取 Steam 数据取决于网络环境。建议通过加速或代理（现已内置代理配置项）来保证稳定的查询状态。
-- 如果出现未知的轮询错误可以使用 `/steam clear_allids` 来清除所有群聊的轮询 id。
+- 只清理一个群请用“删除群”或 `/steam clear_groupids [群号]`。**`/steam clear_allids` 会清除所有群的监控关系**，请先备份。
 - 修改插件参数后如出现重复通知，重载插件即可停掉旧轮询；仍异常时再重启 AstrBot。
 - 如果出现未知的无法提醒，但轮询显示正常的情况，请使用 `/steam on/off` 进行修复。`/steam off` 会持久保存，重启后本群仍保持关闭。
 - `/steam addid`、`/steam on`、`/steam push_group`、排行榜推送只能在群聊使用。NapCat / go-cqhttp 用数字群号；QQ 官方机器人用群 OpenID（不要填普通 QQ 群号）。联动群也要在目标群里执行一次命令，才能记下该群的投递会话。
@@ -117,7 +133,7 @@
 - Steam 查询出现 `ConnectTimeout` / `ReadTimeout` 时，结束卡仍会按时发出，不会等到下次开局才补发。网络不稳定时建议开启代理。
 - 监控人数较多时，建议适当调高 `max_group_size` 并保持智能轮询，以兼顾时效与 Steam 限流。
 - Steam 摘要同一时刻只有一个 `gameid`，插件不能识别「同时玩多款游戏」，A→B 会视为切换并立即结算 A。
-- `4.15.0` 候选不包含字体二进制：HarmonyOS Sans SC 文件对应版本的再分发授权未核验。运行时沿用 `assets/fonts/manifest.json` 的下载和校验机制；也可使用有权在本地使用的已安装字体。字体尚未就绪时，图片可能缺字。可用 `/steam fonts` 查看状态，`/steam fonts download` 下载，`/steam fonts clean` 仅清理插件数据目录中受管的字体，不删除程序素材或系统字体。
+- `5.0.1` 版本不包含字体二进制：HarmonyOS Sans SC 文件对应版本的再分发授权未核验。运行时沿用 `assets/fonts/manifest.json` 的下载和校验机制；也可使用有权在本地使用的已安装字体。字体尚未就绪时，图片可能缺字。可用 `/steam fonts` 查看状态，`/steam fonts download` 下载，`/steam fonts clean` 仅清理插件数据目录中受管的字体，不删除程序素材或系统字体。
 
 ## 演示截图
 ![开始游戏示例](https://raw.githubusercontent.com/Maoer233/astrbot_plugin_steam_status_monitor/main/assets/images/str.png)
@@ -170,7 +186,7 @@
 ### 注意事项
 
 - AppID 和密钥属于敏感凭据，请勿截图、提交到 Git 或发送给他人。
-- 页面显示的 `******` 是固定掩码，不包含密钥尾缀。省略密钥字段或原样提交掩码会保留原密钥。
+- 页面显示的 `******` 是固定掩码，不包含密钥尾缀。省略密钥字段或原样提交掩码会保留原密钥；显式清空需使用清空选项。
 - 回调地址只负责配置记录与格式校验，实际 Webhook 可达性、签名验证和 QQ 开放平台登记仍需在对应适配器及开放平台完成。
 - `markdown` 是否可发送取决于机器人账号当前拥有的 QQ 开放平台能力。
 - 普通 QQ 群号不能转换为群 OpenID。若不确定，请留空并从目标 QQ 官方群执行同步命令。
@@ -206,6 +222,7 @@ AstrBot 只扫描 `Star` 子类上的命令装饰器，注册桩必须留在插�
 - `/steam set [参数] [值]` 设置配置参数（如 `/steam set poll_interval_sec 30`）
 - `/steam addid [SteamID/链接/好友码] [@用户] [备注名]` 添加玩家并可选 **@用户** 绑定（通过 @ 群成员完成QQ绑定，支持多种格式）
 - `/steam delid [SteamID/好友码/链接]` 从本群监控列表删除SteamID
+- `/steam clear_groupids [群号]` 清理指定群的监控与分发，保留其他群的订阅；仍有分发但无可用接替群时取消清理
 - `/steam BL [AppID]` 强制加入游戏黑名单（逗号/全角逗号/空格分隔多个，自动切换为黑名单模式，立即生效）
 - `/steam BL list` 查看当前过滤模式与黑名单
 - `/steam BL del [AppID]` 从黑名单删除（支持多个 AppID）
@@ -265,11 +282,22 @@ python -B scripts/build_candidate.py verify --tested-manifest "<验收目录>/te
 > 如果本项目对您的生活 / 工作产生了帮助，或者您关注本项目的未来发展，请给项目 Star，这是我维护这个开源项目的动力 ❤️。
 
 ## 更新记录
-- V4.15.0（本地候选，未对外发布）
-  - **配置保密**：`/steam config` 只显示公开摘要；WebUI 的密钥与一般设置分开处理，保存失败不会报告成功。
-  - **主题与上下线**：旧配置缺少主题字段时默认 `glass`。用 `/steam style classic` 恢复经典卡片；经典 Steam 好友列表和 V3 卡片由 `enable_steam_style` 选择，切回 `glass` 后恢复保存的上下线图片偏好。`classic` 不是配置保密或推送故障的回退方案。
-  - **兼容边界**：AstrBot 4.29.4／4.30.3 的 QQ 官方适配器（WebSocket 和 Webhook）在主动发送时会截断含下划线的群 OpenID。为避免误投，插件不向这类目标主动推送，包括成就和日榜。普通通知重试不跨重启，平台超时也不承诺恰好一次送达。
-  - **候选清单**：不随包再分发授权未核验的 HarmonyOS Sans SC 字体；只从当前源码快照按白名单构建，与旧 ZIP 分开核验，不混用。
+- [V5.0.1（2026/12/26）](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor/releases/tag/v5.0.1)
+  - **全局主题与配置安全（PR #73）**
+    - 新增默认启用的 `glass`（毛玻璃极光）全局图片主题，可用 `/steam style classic` 即时切回经典主题；旧配置缺少主题字段时默认 `glass`。`enable_presence_image` 默认关闭，上下线图片卡需显式开启。
+    - `/steam config` 只显示公开配置摘要；WebUI 的密钥与一般设置分开处理，固定掩码 `******`，保存失败不会报告成功。新增 `ssl_ca_file` 自定义 CA 证书支持（不关闭 TLS 校验）。
+    - 重构通知队列、投递与渲染线程池；对 QQ 官方适配器会截断的含下划线群 OpenID 主动投递进行防护。
+    - 发布流程改为白名单构建（`scripts/build_candidate.py`），与旧 ZIP 分开核验。
+  - **跨群管理、通知偏好、多 Key 轮询与 WebUI（PR #74）**
+    - 限制配置回显，修复保存失败误报；统一群会话解析和投递结果检查，排行榜渲染后复核订阅、账号和数据范围。新增本地群备注、群监控开关和最近投递诊断。
+    - 变更明细与确认框逐人对照主群和分发群，标出筛选外玩家，突出移除原主群、停止监控和清理绑定的影响。
+    - 新增只读监控健康检查和关系备份。恢复先预览、确认并保存恢复前快照，写入失败时回滚。
+    - 大列表搜索复用保留的群和玩家行，减少重复头像请求。见[100 × 100 与 300 × 300 离线对比](docs/design/group-page-performance.md)。
+    - 状态查询按 Key 独立冷却，新增逐 Key 检测、脱敏统计、轮询诊断、受限手动刷新和可选的管理员私聊提醒。
+    - 新增接收群及逐玩家通知偏好，支持跨日静默、分类型开关和恢复继承；自动榜单只按群设置。
+    - 群聊管理合并分发、补齐、切主和移除入口，支持逐人调整、撤销和一次确认；文本导入、监控映射和整群删除使用独立批次。
+    - 统一主群资格检查和整群清理逻辑，保留其他群订阅；监控关系批量保存，写入失败时报告错误并支持恢复。Shell 迁移逐条记录进度，重载只重试未完成项。
+    - 修复纯分发群的群名、玩家状态、排行榜候选和统计；统一推送时间校验及热更新，避免插件设置覆盖每日推送时间。
 
 - [V4.14.0（2026/12/07）](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor/releases/tag/v4.14.0)
   - **纯文本通知（PR #70）**：关闭图片时，成就播报列出成就名，批量入库按页列出游戏名并提示超限省略的数量。
@@ -510,7 +538,7 @@ python -B scripts/build_candidate.py verify --tested-manifest "<验收目录>/te
   - **甘特图**：展示游戏时间窗口，支持今天/昨天/7天/30天切换
   - **热力图**：团队贡献日历（GitHub 风格）和个人详情页，含游戏占比分析
   - **群聊管理**：增删群聊、增删 SteamID、状态展示
-  - **连接测试**：一键测试 Steam API / Steam Store / SGDB 连通性
+  - **运行诊断**：一键测试 Steam API / Steam Store / SGDB 连通性
   - **Gantt 数据源优化**：优先使用 session_records 真实时间戳，回退按 1:1 分钟映射
   - **新增依赖**：`aiohttp>=3.9.0`（Web 服务器）
 

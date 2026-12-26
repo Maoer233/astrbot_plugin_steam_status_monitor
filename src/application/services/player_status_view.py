@@ -2,6 +2,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...presentation.renderers.steam_list import get_status_text
+from .monitor_groups import MonitorGroups
 
 
 # 与 alllist 一致的 personastate -> 状态 映射（0离线,1在线,2忙碌,3离开,4打盹）
@@ -130,22 +131,10 @@ class PlayerStatusViewService:
         self._plugin = plugin
 
     def steam_ids_for_group(self, group_id: str) -> Tuple[List[str], List[str], List[str]]:
-        plugin = self._plugin
-        direct = [str(sid) for sid in plugin.group_steam_ids.get(group_id, []) or []]
-        push = [
-            str(sid)
-            for sid, push_groups in (getattr(plugin, "push_groups", {}) or {}).items()
-            if group_id in {str(target) for target in push_groups}
-        ]
-        combined = list(dict.fromkeys([*direct, *push]))
-        return direct, push, combined
+        return MonitorGroups(self._plugin).steam_ids_for_group(group_id)
 
     def primary_group_of(self, sid: str, fallback: str) -> str:
-        sid = str(sid)
-        for owner_group_id, owner_steam_ids in self._plugin.group_steam_ids.items():
-            if sid in {str(owner_sid) for owner_sid in owner_steam_ids}:
-                return owner_group_id
-        return fallback
+        return MonitorGroups(self._plugin).primary.get(str(sid), fallback)
 
     async def build_row(
         self,
@@ -176,12 +165,17 @@ class PlayerStatusViewService:
     async def build_group_rows(self, group_id: str, now: Optional[int] = None) -> List[dict]:
         plugin = self._plugin
         now = int(now if now is not None else time.time())
-        direct, _, steam_ids = self.steam_ids_for_group(group_id)
-        status_map = await plugin.fetch_player_statuses_batch(steam_ids) if steam_ids else {}
+        view = MonitorGroups(plugin)
+        direct, push, steam_ids = view.steam_ids_for_group(group_id)
+        # Manual queries reuse the owner's sample; only cold misses need a lookup.
+        cached = {sid: view.states[sid] for sid in push if sid in view.states}
+        query = direct + [sid for sid in push if sid not in cached]
+        if query:
+            cached.update(await plugin.fetch_player_statuses_batch(query))
         rows = []
         for sid in steam_ids:
-            primary = group_id if sid in direct else self.primary_group_of(sid, group_id)
-            rows.append(await self.build_row(sid, status_map.get(sid), group_id=primary, now=now))
+            primary = view.primary.get(sid, group_id)
+            rows.append(await self.build_row(sid, cached.get(sid), group_id=primary, now=now))
         return rows
 
     async def build_all_rows(self, now: Optional[int] = None) -> List[dict]:

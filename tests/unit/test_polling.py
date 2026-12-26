@@ -39,7 +39,7 @@ class PollingScheduleTests(unittest.TestCase):
                 lastlogoff=None,
                 fixed_interval=90,
             ),
-            (90, "固定1分钟轮询"),
+            (90, "固定90秒轮询"),
         )
 
 

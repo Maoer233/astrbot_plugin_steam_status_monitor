@@ -20,7 +20,7 @@ from src.presentation.renderers.rank import render_rank_image
 from src.presentation.renderers.steam_list import render_steam_list_image
 
 
-TEST_VERSION = "4.15.0"
+TEST_VERSION = "5.0.1"
 
 
 def _assert_label_pixels(render, label, region):

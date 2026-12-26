@@ -19,7 +19,9 @@ class PluginStub:
         self.running_groups = set()
         self.group_monitor_enabled = {}
         self.group_achievement_enabled = {}
-        self.notify_sessions = {}
+        self.notify_sessions = {
+            gid: f"bot:GroupMessage:0_{gid}" for routes in self.push_groups.values() for gid in routes
+        }
         self.achievement_poll_tasks = {}
         self.achievement_snapshots = {}
         self.achievement_fail_count = {}
@@ -205,7 +207,7 @@ def test_promotion_cleans_original_primary_when_empty():
     plugin = PluginStub({"111": [sid]}, {sid: ["222"]})
     plugin.running_groups = {"111"}
     plugin.group_monitor_enabled = {"111": True}
-    plugin.notify_sessions = {"111": "session1"}
+    plugin.notify_sessions["111"] = "session1"
     service = MonitorAdminService(plugin)
 
     result = service.remove_player("111", sid)

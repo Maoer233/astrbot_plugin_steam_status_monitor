@@ -1,6 +1,7 @@
 import os
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from typing import List, Optional, Tuple
 
 from ...domain.ranking.push_scopes import build_rank_push_scopes
@@ -10,8 +11,26 @@ from ...presentation.renderers.rank import render_rank_image
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
 from ...shared.utils.notify_session import (
-    group_notification_target, group_transport_block_reason, is_valid_group_id, notification_adapter,
+    delivery_block_reason, group_notification_target, group_transport_block_reason,
+    is_valid_group_id, notification_adapter, send_group_message,
 )
+
+
+def update_rank_push(plugin, *, add=(), remove=(), global_scope=None):
+    from ...infrastructure.persistence.monitor_write import monitor_batch
+
+    try:
+        with monitor_batch(plugin) as batch:
+            old_groups = plugin.rank_push_groups
+            removed = set(remove)
+            plugin.rank_push_groups = list(dict.fromkeys(
+                gid for gid in [*old_groups, *add] if gid not in removed
+            ))
+            if global_scope is not None:
+                plugin.rank_push_all = global_scope
+            batch.save(plugin._save_rank_push_groups)
+    except Exception as exc:
+        raise OSError("订阅保存失败，请检查插件数据目录权限及可用空间。") from exc
 
 
 def parse_rank_period(period: str = "") -> Tuple[int, str]:
@@ -115,15 +134,18 @@ class RankViewService:
             return await plugin.get_game_cover_url(gameid)
 
         font_path = resolve_font_path("NotoSansHans-Regular.otf")
+        from ...plugin.web_fields import renderer_options
+        # 主题策略仍由 renderer_options 提供扩展位；本轮已解析的 effective_style 优先。
+        renderer_kwargs = dict(renderer_options(plugin))
+        renderer_kwargs["style"] = effective_style
         img_bytes = await render_rank_image(
             plugin.data_dir,
             rank_data,
             period_label,
             font_path=font_path,
             proxy=plugin.proxy,
-            cover_fetcher=cover_fetcher,
+            cover_fetcher=cover_fetcher, **renderer_kwargs,
             avatar_frame_paths=avatar_frame_paths,
-            style=effective_style,
             version=getattr(plugin, "_plugin_version", None),
         )
         return img_bytes or None
@@ -197,28 +219,47 @@ class RankViewService:
             parts = raw.split()
             target = parts[1] if len(parts) >= 2 else (group_id or "default")
             if target in plugin.rank_push_groups:
-                plugin.rank_push_groups.remove(target)
-                plugin._save_rank_push_groups()
+                try:
+                    update_rank_push(plugin, remove=[target])
+                except OSError as exc:
+                    return RankPushConfigResult(str(exc))
                 return RankPushConfigResult(f"已关闭群 {target} 的每日排行榜推送。")
             return RankPushConfigResult(f"群 {target} 未在推送列表中。")
         if not is_valid_group_id(group_id):
             return RankPushConfigResult("请在群聊中开启排行榜推送。")
-        plugin.rank_push_all = action == "all"
-        if group_id not in plugin.rank_push_groups:
-            plugin.rank_push_groups.append(group_id)
-        plugin._save_rank_push_groups()
+        try:
+            update_rank_push(plugin, add=[group_id], global_scope=action == "all")
+        except OSError as exc:
+            return RankPushConfigResult(str(exc))
         if plugin.rank_push_all:
             return RankPushConfigResult("已开启每日排行榜自动推送（全局排行）")
         return RankPushConfigResult("已开启本群每日排行榜自动推送。")
 
-    async def push_daily(self) -> None:
+    def _push_scopes(self):
+        return build_rank_push_scopes(
+            getattr(self._plugin, "rank_push_groups", []),
+            use_global_rank=getattr(self._plugin, "rank_push_all", False),
+        )
+
+    def scheduled_targets(self, now_dt):
+        """锁定本轮允许的 (接收群, 数据范围) 和实际会话，静默结束后不扩大发送。"""
+        plugin = self._plugin
+        sessions = getattr(plugin, "notify_sessions", {})
+        targets = {}
+        for scope in self._push_scopes():
+            group_id, _ = scope
+            session = sessions.get(group_id)
+            if (not delivery_block_reason(plugin, session, group_id)
+                    and (now_dt is None or plugin._rank_push_allowed(now_dt, group_id))):
+                targets[scope] = session
+        return targets
+
+    async def push_daily(self, *, scheduled_targets=None) -> None:
+        """手动测试不传快照；自动发送仅允许收窄调度时的目标。"""
         plugin = self._plugin
         # 一轮推送的所有目标共享同一主题；下一轮重新读取设置。
         round_style = resolve_plugin_style(getattr(plugin, "config", None))
-        scopes = build_rank_push_scopes(
-            getattr(plugin, "rank_push_groups", []),
-            use_global_rank=getattr(plugin, "rank_push_all", False),
-        )
+        scopes = self._push_scopes()
         if not scopes:
             logger.warning(
                 "[排行榜] 没有目标群可推送"
@@ -226,9 +267,14 @@ class RankViewService:
             )
             return
 
+        # Manual tests bypass quiet hours only, never account/scope checks.
+        targets = self.scheduled_targets(None) if scheduled_targets is None else dict(scheduled_targets)
         rendered_files = {}
         try:
-            for target_group_id, data_group_id in scopes:
+            for scope in scopes:
+                target_group_id, data_group_id = scope
+                if scope not in targets:
+                    continue
                 render_key = (
                     ("global", None)
                     if data_group_id is None
@@ -253,7 +299,7 @@ class RankViewService:
                         rendered_files[render_key] = tmp_path
                     except Exception as exc:
                         logger.error(
-                            f"[排行榜] 渲染群 {data_group_id or '全局'} 昨日榜单失败: {exc}"
+                            f"[排行榜] 渲染群 {data_group_id or '全局'} 昨日榜单失败: {type(exc).__name__}"
                         )
                         rendered_files[render_key] = None
 
@@ -262,6 +308,12 @@ class RankViewService:
                     continue
                 try:
                     session = getattr(plugin, "notify_sessions", {}).get(target_group_id)
+                    # 渲染期间订阅、会话、群开关或通知偏好都可能变化；发送前按当前状态复核。
+                    if (session != targets[scope] or scope not in self._push_scopes()
+                            or delivery_block_reason(plugin, session, target_group_id)
+                            or (scheduled_targets is not None
+                                and not plugin._rank_push_allowed(datetime.now(), target_group_id))):
+                        continue
                     adapter = notification_adapter(getattr(plugin, "context", None), session)
                     target = group_notification_target(session, adapter=adapter, group_id=target_group_id)
                     if not target:
@@ -270,12 +322,14 @@ class RankViewService:
                     if group_transport_block_reason(adapter, target[1]):
                         logger.warning("[排行榜] 跳过不受当前 SDK 支持的 QQ 官方群（群 OpenID 含下划线）")
                         continue
-                    await self.send_rank_image(session, tmp_path)
+                    if await self.send_rank_image(session, tmp_path) is False:
+                        logger.warning("[排行榜] 未匹配投递平台或投递被拦截，请核对账号和群会话")
+                        continue
                     logger.info(f"[排行榜] 已推送昨日排行榜到群 {target_group_id}")
                 except Exception as exc:
-                    logger.error(f"[排行榜] 推送群 {target_group_id} 失败: {exc}")
+                    logger.error(f"[排行榜] 推送群 {target_group_id} 失败: {type(exc).__name__}")
         except Exception as exc:
-            logger.error(f"[排行榜] 每日推送异常: {exc}")
+            logger.error(f"[排行榜] 每日推送异常: {type(exc).__name__}")
         finally:
             for tmp_path in {path for path in rendered_files.values() if path}:
                 try:
@@ -283,12 +337,12 @@ class RankViewService:
                 except OSError as exc:
                     logger.warning(f"[排行榜] 清理临时图片失败 {tmp_path}: {exc}")
 
-    async def send_rank_image(self, session: str, tmp_path: str) -> None:
+    async def send_rank_image(self, session: str, tmp_path: str) -> bool:
         from astrbot.api.event import MessageChain
         from astrbot.api.message_components import Image, Plain
 
-        await self._plugin.context.send_message(
-            session,
+        return await send_group_message(
+            self._plugin, session,
             MessageChain([
                 Plain("📊 昨日游戏时长排行榜来啦！\n"),
                 Image.fromFileSystem(tmp_path),

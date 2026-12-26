@@ -74,18 +74,16 @@ HELP_TEXT = (
 
 
 async def config(plugin, event):
+    from ...plugin.web_fields import public_summary
+
     cfg = plugin.config
-    lines = [f"图片主题：{resolve_plugin_style(cfg)}", f"上下线通知通道：{presence_channel_label(cfg)}"]
-    for key, label in (
-        ("enable_user_online_notify", "上线提醒"),
-        ("enable_user_offline_notify", "下线提醒"),
-        ("enable_game_start_notify", "开始游戏提醒"),
-        ("enable_game_end_notify", "结束游戏提醒"),
-        ("enable_achievement_poll", "成就提醒"),
-        ("enable_owned_games_notify", "新入库提醒"),
-    ):
-        lines.append(f"{label}：{'开启' if config_bool(cfg, key) else '关闭'}")
-    yield event.plain_result("当前配置摘要：\n" + "\n".join(lines))
+    # PR74 的公开摘要（只含开关布尔值）+ main 的主题/上下线通道提示；均不读取密钥。
+    lines = [
+        public_summary(cfg),
+        f"图片主题：{resolve_plugin_style(cfg)}",
+        f"上下线通知通道：{presence_channel_label(cfg)}",
+    ]
+    yield event.plain_result("\n".join(lines))
 
 
 async def set_config(plugin, event, key: str, value: str):
@@ -618,4 +616,4 @@ async def clear_cache(plugin, event):
         msg = "已清除以下缓存目录：\n" + "\n".join(cleared) if cleared else "未找到任何缓存目录，无需清理。"
         yield event.plain_result(msg)
     except Exception as exc:
-        yield event.plain_result(f"清除缓存失败: {exc}")
+        yield event.plain_result(f"清除缓存失败（{type(exc).__name__}），请检查缓存目录权限。")
