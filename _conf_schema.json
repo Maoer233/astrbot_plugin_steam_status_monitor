@@ -98,10 +98,10 @@
   "image_render_style": {
     "description": "全局图片渲染主题",
     "type": "string",
-    "hint": "glass=毛玻璃极光主题（默认，覆盖全部卡片及上下线图片）；classic=经典原版主题（上下线恢复纯文本）。支持 WebUI 保存或 /steam style [glass|classic] 即时切换，无需重启",
+    "hint": "classic=经典原版主题（默认）；glass=毛玻璃极光主题（覆盖全部卡片及上下线图片）。支持 WebUI 保存或 /steam style [glass|classic] 即时切换，无需重启",
     "options": ["glass", "classic"],
     "enum": ["glass", "classic"],
-    "default": "glass"
+    "default": "classic"
   },
   "enable_presence_image": {
     "description": "上下线通知发送图片开关",

@@ -152,7 +152,7 @@ class RankViewTests(unittest.IsolatedAsyncioTestCase):
         view.send_rank_image = send_message
         with patch("src.application.services.rank_view.os.unlink"):
             await view.push_daily()
-        self.assertEqual([("111", "glass"), ("222", "glass")], calls)
+        self.assertEqual([("111", "classic"), ("222", "classic")], calls)
         self.assertEqual(1, len(sent))
         self.assertEqual("qq:GroupMessage:0_222", sent[0][0])
 

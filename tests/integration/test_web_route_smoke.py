@@ -204,7 +204,7 @@ async def test_all_get_routes_are_reachable(tmp_path, monkeypatch, steam_render_
     assert results["/groups/<group_id>/players"]["players"][0]["sid"] == SID
     assert results["/bindings"]["bindings"][0]["steamid"] == SID
     assert results["/push/settings"]["all_groups"] == [GID]
-    assert results["/settings"]["image_render_style"] == "glass"
+    assert results["/settings"]["image_render_style"] == "classic"
     assert "qq_official_secret" in results["/qq-official/settings"]
     assert results["/permissions"] == {"commands": []}
     assert results["/players/search"]["results"][0]["sid"] == SID

@@ -33,7 +33,7 @@
 - **多种 ID 输入格式**：`addid` 现支持 SteamID64、个人资料链接、自定义 vanity URL、`s.team` 短链、8 位好友码等多种格式
 - **通知开关精细化**：可独立控制游戏结束通知、成就推送、以及图片/文本推送方式
 - **通知偏好**：按接收群和玩家设置播报类型及静默时段，图文发送方式仍由全局配置控制。
-- **全局图片主题**：默认 `glass`（毛玻璃极光），支持切换到 `classic`（经典原版）。上下线图只在 `glass` 下可用。
+- **全局图片主题**：默认 `classic`（经典原版），可切换到 `glass`（毛玻璃极光）。上下线图只在 `glass` 下可用。
 - **结束卡长名**：长游戏名按开始卡同一套策略拉长画布并换行，不再截断
 - **无效会话过滤**：跳过空群号 / `GroupMessage:0_` 等无法投递的 QQ 会话；QQ 官方机器人群 OpenID 可作为监控键和推送目标
 - **超时不堵结束卡**：Steam 查询超时期间仍结算到期会话并立刻推送结束通知，不会攒到下次开局
@@ -68,7 +68,7 @@
    - `/steam addid 123456789`（8 位好友码）
 4. 启动轮询：
    `/steam on`  启动本群 Steam 状态监控，后续状态变更会自动推送。
-5. 如需使用管理页面，在 AstrBot WebUI 的插件详情中打开“Steam 状态监控”页面。需要还原经典图时，可保存 `classic`，或由管理员执行 `/steam style classic`；`/steam style glass` 切回毛玻璃主题，无需重启。
+5. 如需使用管理页面，在 AstrBot WebUI 的插件详情中打开“Steam 状态监控”页面。想使用毛玻璃主题时，可保存 `glass`，或由管理员执行 `/steam style glass`；`/steam style classic` 切回经典主题，无需重启。
 
 ## 配置项说明
 | 配置项 | 说明 | 默认值 |
@@ -88,7 +88,7 @@
 | `game_filter_ids` | 过滤 AppID 列表（逗号分隔，修改后立即生效） | 空 |
 | `detailed_poll_log` | 详细轮询日志开关 | true |
 | `enable_achievement_poll` | 成就轮询推送开关 | true |
-| `image_render_style` | 全局图片主题：`glass`（毛玻璃极光）或 `classic`（经典原版）；旧配置缺键时也使用 `glass` | `glass` |
+| `image_render_style` | 全局图片主题：`classic`（经典原版）或 `glass`（毛玻璃极光）；旧配置缺键时也使用 `classic` | `classic` |
 | `enable_steam_style` | 仅 `classic` 列表生效：`true` 使用 Steam 好友列表，`false` 使用原 V3 卡片；`glass` 列表不受此项影响 | false |
 | `enable_game_end_notify` | 游戏结束通知开关 | true |
 | `enable_game_start_notify` | 游戏开始通知的全局默认开关，不影响时长记录 | true |
@@ -284,7 +284,7 @@ python -B scripts/build_candidate.py verify --tested-manifest "<验收目录>/te
 ## 更新记录
 - [V5.0.1（2026/12/26）](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor/releases/tag/v5.0.1)
   - **全局主题与配置安全（PR #73）**
-    - 新增默认启用的 `glass`（毛玻璃极光）全局图片主题，可用 `/steam style classic` 即时切回经典主题；旧配置缺少主题字段时默认 `glass`。`enable_presence_image` 默认关闭，上下线图片卡需显式开启。
+  - 新增 `glass`（毛玻璃极光）全局图片主题，可用 `/steam style glass` 即时开启；默认仍为经典 `classic` 主题（旧配置缺少主题字段时也默认 `classic`）。`enable_presence_image` 默认关闭，上下线图片卡需显式开启。
     - `/steam config` 只显示公开配置摘要；WebUI 的密钥与一般设置分开处理，固定掩码 `******`，保存失败不会报告成功。新增 `ssl_ca_file` 自定义 CA 证书支持（不关闭 TLS 校验）。
     - 重构通知队列、投递与渲染线程池；对 QQ 官方适配器会截断的含下划线群 OpenID 主动投递进行防护。
     - 发布流程改为白名单构建（`scripts/build_candidate.py`），与旧 ZIP 分开核验。

@@ -204,7 +204,8 @@ async def test_legacy_tenth_positional_steam_style_preserves_classic_layouts(mon
 @pytest.mark.parametrize(
     "config, override, expected_style, lookup",
     [
-        ({}, None, "glass", "steam"),
+        ({}, None, "classic", None),
+        ({"image_render_style": "glass"}, None, "glass", "steam"),
         ({"image_render_style": "classic", "enable_steam_style": True}, None, "classic", "qq"),
         ({"image_render_style": "classic", "enable_steam_style": False}, None, "classic", None),
         ({"image_render_style": "classic", "enable_steam_style": True}, "glass", "glass", "steam"),

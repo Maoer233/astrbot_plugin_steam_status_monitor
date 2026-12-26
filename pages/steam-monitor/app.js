@@ -3034,8 +3034,8 @@ const SO=settingSections.flatMap(section=>section.keys);
 const BK=["enable_proxy","font_download_enabled","owned_games_include_free","enable_failure_blacklist","detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
 const SELV={
   image_render_style:[
-    {v:"glass",t:"毛玻璃极光（默认）"},
-    {v:"classic",t:"经典原版"}
+    {v:"classic",t:"经典原版（默认）"},
+    {v:"glass",t:"毛玻璃极光"}
   ],
   price_currency:["CNY", "JPY", "USD", "EUR", "GBP", "KRW", "RUB", "UAH", "TRY", "PLN", "BRL", "INR", "HKD", "TWD"].map(v=>({v,t:v})),
   price_region:["CN", "US", "JP", "KR", "RU", "UA", "TR", "HK", "TW"].map(v=>({v,t:v})),

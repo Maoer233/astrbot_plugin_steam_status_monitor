@@ -52,7 +52,7 @@ _WEB_BOOL = (
     "enable_proxy", "enable_owned_games_notify",
 )
 _WEB_DEFAULTS = {
-    "image_render_style": "glass",
+    "image_render_style": "classic",
     "smart_poll_intervals": "1,3,5,10,20,30",
     "fixed_poll_interval": 0,
     "retry_times": 3,
