@@ -513,7 +513,7 @@ class WebAdminAPI:
             rank_style = (
                 resolve_plugin_style(getattr(p, "config", None))
                 if callable(resolve_plugin_style)
-                else "glass"
+                else "classic"
             )
             img_bytes = await render_rank_image(
                 getattr(p, "data_dir", ""),

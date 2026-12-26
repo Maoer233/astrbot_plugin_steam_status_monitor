@@ -3,7 +3,8 @@
 STYLE_GLASS = "glass"
 STYLE_CLASSIC = "classic"
 VALID_RENDER_STYLES = (STYLE_GLASS, STYLE_CLASSIC)
-DEFAULT_RENDER_STYLE = STYLE_GLASS
+# 默认使用经典原版主题；毛玻璃主题需要用户显式切换（/steam style glass 或 WebUI）。
+DEFAULT_RENDER_STYLE = STYLE_CLASSIC
 
 # 与配置 schema 的默认值保持一致；旧配置可能存了字符串布尔值。
 BOOL_DEFAULTS = {

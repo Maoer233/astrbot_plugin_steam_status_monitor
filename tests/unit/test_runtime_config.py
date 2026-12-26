@@ -32,7 +32,7 @@ def test_apply_runtime_config_sets_runtime_fields():
     assert plugin.rank_push_hour == 9
     assert plugin.rank_push_minute == 15
     assert plugin.config["notify_quiet_hours"] == "0,0"
-    assert plugin.config["image_render_style"] == "glass"
+    assert plugin.config["image_render_style"] == "classic"
     assert plugin.config["enable_presence_image"] is False
     assert plugin.proxy is None
     client_cls.assert_called_once()

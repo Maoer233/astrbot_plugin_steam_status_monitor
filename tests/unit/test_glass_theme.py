@@ -36,11 +36,13 @@ class GlassThemeConfigTests(unittest.TestCase):
     def test_normalize_and_resolve_style(self):
         self.assertEqual(STYLE_GLASS, normalize_render_style("  GLASS "))
         self.assertEqual(STYLE_CLASSIC, normalize_render_style("Classic"))
-        self.assertEqual(STYLE_GLASS, normalize_render_style("invalid"))
+        # 默认主题为 classic；非法值回退到默认值。
+        self.assertEqual(STYLE_CLASSIC, normalize_render_style("invalid"))
         self.assertEqual(STYLE_CLASSIC, normalize_render_style("invalid", default=STYLE_CLASSIC))
 
-        self.assertEqual(STYLE_GLASS, resolve_plugin_style(None))
+        self.assertEqual(STYLE_CLASSIC, resolve_plugin_style(None))
         self.assertEqual(STYLE_CLASSIC, resolve_plugin_style({"image_render_style": "classic"}))
+        self.assertEqual(STYLE_GLASS, resolve_plugin_style(None, override="glass"))
         self.assertEqual(
             STYLE_GLASS,
             resolve_plugin_style({"image_render_style": "classic"}, override="glass"),
@@ -49,7 +51,8 @@ class GlassThemeConfigTests(unittest.TestCase):
     def test_should_render_presence_image_matrix(self):
         # 默认关闭：旧配置缺键时不改变既有上下线通知的纯文本行为
         self.assertFalse(should_render_presence_image({}))
-        self.assertTrue(should_render_presence_image({"enable_presence_image": True}))
+        # 默认主题是 classic，即使打开上下线图片偏好也不会渲染；需要显式 glass。
+        self.assertFalse(should_render_presence_image({"enable_presence_image": True}))
         self.assertTrue(
             should_render_presence_image({
                 "image_render_style": "glass",

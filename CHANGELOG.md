@@ -4,9 +4,9 @@
 
 ## ✨ 新增功能与视觉升级
 
-- **全局毛玻璃极光主题（`glass`，默认启用）**
+- **全局毛玻璃极光主题（`glass`，可选）**
   - 新增 `glass` 全局图片渲染主题，覆盖开始游戏、结束游戏、价格与游戏详情、玩家状态列表（`list` / `alllist` / `steamwho`）、游戏时长排行榜、新入库富卡、新入库合并清单以及成就黑名单表格。
-  - 旧配置缺少 `image_render_style` 字段时默认采用 `glass`；习惯旧版界面的用户可随时切回 `classic`（经典原版）。
+  - 默认主题仍为 `classic`（经典原版）；旧配置缺少 `image_render_style` 字段时也使用 `classic`。需要毛玻璃主题的用户可随时执行 `/steam style glass` 或在 WebUI 切换。
 - **主题即时切换指令 `/steam style`**
   - 新增管理员指令 `/steam style [glass|classic]`，支持查看当前主题或免重启即时切换全局卡片风格；WebUI 设置页保存后同样即时生效。
   - 明确 `enable_steam_style` 作用域：仅在 `classic` 主题下控制「Steam 好友列表风格」与「V3 经典卡片」的切换；`glass` 主题下统一使用毛玻璃列表卡片。
@@ -46,6 +46,6 @@
 
 ## ⚠️ 升级注意事项
 
-- 升级后卡片默认启用 `glass` 毛玻璃主题；如需还原旧版外观，管理员直接执行 `/steam style classic` 或在 WebUI 中将「全局图片渲染主题」设为 `classic` 即可，无需重启 AstrBot。
+- 升级后默认保持经典 `classic` 主题（外观与升级前一致）；如需毛玻璃外观，管理员执行 `/steam style glass` 或在 WebUI 中将「全局图片渲染主题」设为 `glass` 即可，无需重启 AstrBot。
 - 上下线图片卡（`enable_presence_image`）默认关闭，需手动开启；升级不会改变既有用户的上下线纯文本推送。
 - 若首次部署且未预装 CJK 字体，启动后插件会在后台自动下载字体包，可用 `/steam fonts` 查看就绪状态。
