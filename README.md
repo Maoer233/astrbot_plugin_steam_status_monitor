@@ -79,7 +79,7 @@
 | `enable_network_fluctuation_notify` | 网络波动通知开关（纯文本） | true |
 | `enable_user_online_notify` | 用户上线通知方向开关，受轮询间隔影响 | false |
 | `enable_user_offline_notify` | 用户下线通知方向开关，附本次在线时长（已知时）；至少 180 秒防抖 | false |
-| `enable_presence_image` | 上下线图片偏好：仅 `glass` 且全局允许发图时生效；切到 `classic` 不清空偏好 | true |
+| `enable_presence_image` | 上下线图片偏好：仅 `glass` 且全局允许发图时生效；切到 `classic` 不清空偏好 | false |
 | `notify_send_image` | 通知发送图片开关 | true |
 | `notify_send_text` | 通知发送文本开关 | true |
 | `notify_quiet_hours` | 静默时段（免打扰），格式 `起始小时,结束小时`（整点 0–23）；`0,8` = 00:00–07:59，`23,8` = 23:00–次日 07:59，`0,0` 或两值相同 = 关闭；非法值按关闭处理。仅跳过播报，轮询与数据记录照常，命中即丢弃不补发 | `0,0` |

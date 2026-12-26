@@ -390,6 +390,7 @@ async def test_targets_share_running_render_task_but_not_delivery_state():
 async def test_same_event_with_different_actual_avatar_is_not_shared():
     plugin = FakePlugin()
     plugin.config["notify_send_image"] = True
+    plugin.config["enable_presence_image"] = True
     plugin.notify_sessions["g2"] = "bot:GroupMessage:456"
     plugin.enqueue([online(1, _event_id="online-1", avatar_url="mock-A")])
     plugin.enqueue([online(1, _event_id="online-1", avatar_url="mock-B")], "g2")
@@ -427,7 +428,8 @@ async def test_style_changes_during_render_and_latest_umo_is_used():
 @pytest.mark.parametrize("change", ["direction", "quiet", "channel", "theme"])
 async def test_rendered_presence_is_rechecked_before_transport(change):
     plugin = FakePlugin()
-    plugin.config.update(notify_send_image=True, notify_send_text=False)
+    plugin.config.update(notify_send_image=True, notify_send_text=False,
+                         enable_presence_image=True)
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def render(item, *, style):
@@ -478,7 +480,8 @@ async def test_unavailable_start_does_not_suppress_presence(unavailable):
     elif unavailable == "different_round":
         round_id = "other"
     else:
-        plugin.config.update(notify_send_image=True, notify_send_text=False)
+        plugin.config.update(notify_send_image=True, notify_send_text=False,
+                             enable_presence_image=True)
 
         async def render(item, *, style):
             return b"online" if item["type"] == "online" else None

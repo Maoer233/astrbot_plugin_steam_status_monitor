@@ -11,7 +11,7 @@
   - 新增管理员指令 `/steam style [glass|classic]`，支持查看当前主题或免重启即时切换全局卡片风格；WebUI 设置页保存后同样即时生效。
   - 明确 `enable_steam_style` 作用域：仅在 `classic` 主题下控制「Steam 好友列表风格」与「V3 经典卡片」的切换；`glass` 主题下统一使用毛玻璃列表卡片。
 - **上下线通知毛玻璃图片卡片（`enable_presence_image`）**
-  - 新增 `presence` 卡片渲染器与 `enable_presence_image` 配置项（默认 `true`）。在 `glass` 主题且开启 `notify_send_image` 时，玩家上线/下线通知支持发送毛玻璃状态卡片。
+  - 新增 `presence` 卡片渲染器与 `enable_presence_image` 配置项（默认 `false`，需手动开启）。在 `glass` 主题且开启 `notify_send_image` 时，玩家上线/下线通知可发送毛玻璃状态卡片；未开启时保持升级前的纯文本推送，不改变既有用户的上下线通知行为。
   - 切换至 `classic` 主题时上下线恢复为纯文本推送（需开启文本发送），但不会清空已保存的图片偏好，切回 `glass` 后自动恢复。
 - **自定义 CA 证书支持（`ssl_ca_file`）**
   - 新增 `ssl_ca_file` 配置项，支持指定宿主环境内 PEM 格式 CA 证书绝对路径，在不关闭 TLS 校验的前提下兼容企业网关或自签证书环境。

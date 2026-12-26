@@ -9,7 +9,7 @@ DEFAULT_RENDER_STYLE = STYLE_GLASS
 BOOL_DEFAULTS = {
     "detailed_poll_log": True,
     "enable_achievement_poll": True,
-    "enable_presence_image": True,
+    "enable_presence_image": False,
     "enable_steam_style": False,
     "enable_game_start_notify": True,
     "enable_game_end_notify": True,

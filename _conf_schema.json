@@ -89,8 +89,8 @@
   "enable_presence_image": {
     "description": "上下线通知发送图片开关",
     "type": "bool",
-    "hint": "默认开启。仅在 glass 且允许发图时生效；classic 会保留偏好，不发送上下线图片。若同时关闭发字，上下线也不会推送（修改后立即生效）",
-    "default": true
+    "hint": "默认关闭，保持升级前上下线通知的纯文本行为。仅在 glass 且允许发图时生效；classic 会保留偏好，不发送上下线图片。若同时关闭发字，上下线也不会推送（修改后立即生效）",
+    "default": false
   },
   "enable_steam_style": {
     "description": "Steam列表经典模式渲染风格开关",

@@ -47,7 +47,9 @@ class GlassThemeConfigTests(unittest.TestCase):
         )
 
     def test_should_render_presence_image_matrix(self):
-        self.assertTrue(should_render_presence_image({}))
+        # 默认关闭：旧配置缺键时不改变既有上下线通知的纯文本行为
+        self.assertFalse(should_render_presence_image({}))
+        self.assertTrue(should_render_presence_image({"enable_presence_image": True}))
         self.assertTrue(
             should_render_presence_image({
                 "image_render_style": "glass",

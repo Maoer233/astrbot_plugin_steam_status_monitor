@@ -131,7 +131,7 @@ def apply_runtime_config(plugin, config=None):
     plugin.rank_push_minute = config.get("rank_push_minute", 30)
     # 静默时段与渲染主题：旧配置缺键时补默认值，保证闸门、渲染器与 WebUI 读到一致的默认状态
     config.setdefault("notify_quiet_hours", "0,0")
-    config.setdefault("enable_presence_image", True)
+    config.setdefault("enable_presence_image", False)
     ensure_socks_support(plugin.proxy)
     return config
 

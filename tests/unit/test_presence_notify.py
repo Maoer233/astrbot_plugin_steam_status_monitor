@@ -318,7 +318,10 @@ class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.plugin.sent)
 
     async def test_text_disabled_sends_presence_bytes_in_glass_mode(self):
-        self.plugin.config.update({"notify_send_text": False, "notify_send_image": True, "image_render_style": "glass"})
+        self.plugin.config.update({
+            "notify_send_text": False, "notify_send_image": True,
+            "image_render_style": "glass", "enable_presence_image": True,
+        })
         png = b"\x89PNG\r\n\x1a\nfixture"
         with patch("src.application.services.notification_tracking.render_presence", new=AsyncMock(return_value=png)):
             failed = await self.plugin._send_merged_notification("g1", [{"type": "offline", "sid": "s1", "name": "小明"}])
@@ -330,7 +333,10 @@ class PresenceSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(png, base64.b64decode(component.file.removeprefix("base64://")))
 
     async def test_presence_render_failure_retries_when_image_only_glass(self):
-        self.plugin.config.update({"notify_send_text": False, "notify_send_image": True, "image_render_style": "glass"})
+        self.plugin.config.update({
+            "notify_send_text": False, "notify_send_image": True,
+            "image_render_style": "glass", "enable_presence_image": True,
+        })
         self.plugin._render_notification_image = AsyncMock(return_value=None)
         failed = await self.plugin._send_merged_notification("g1", [{"type": "online", "sid": "s1", "name": "小明"}])
         self.assertEqual(1, len(failed))
