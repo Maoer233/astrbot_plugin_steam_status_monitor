@@ -7,6 +7,7 @@ from ...presentation.renderers.steam_list import render_steam_list_image
 from ...presentation.renderers.game_start import get_avatar_frame_url, get_avatar_frame_path
 from ...shared.config_policy import STYLE_GLASS, resolve_plugin_style
 from ...shared.message_images import image_bytes_result
+from ...shared.render_worker import RENDER_BUSY_HINT, RenderBusyError
 from ...shared.utils.mentions import qq_avatar_url
 from .player_status_view import PlayerStatusViewService, build_player_row
 
@@ -222,7 +223,11 @@ async def handle_steam_list(
             group_id = "default"
     view = getattr(self, "player_status_view", None) or PlayerStatusViewService(self)
     user_list = await view.build_group_rows(group_id)
-    png = await render_user_list_bytes(self, event, user_list, font_path=font_path, proxy=proxy)
+    try:
+        png = await render_user_list_bytes(self, event, user_list, font_path=font_path, proxy=proxy)
+    except RenderBusyError:
+        yield event.plain_result(RENDER_BUSY_HINT)
+        return
     if png:
         yield image_bytes_result(event, png)
     else:

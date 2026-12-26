@@ -5,6 +5,7 @@ from ...application.services.player_status_view import format_alllist_text, sort
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
 from ...shared.message_images import image_bytes_result
+from ...shared.render_worker import RENDER_BUSY_HINT, RenderBusyError
 from ...shared.utils.mentions import parse_mentioned_user_id
 from ...shared.utils.notify_session import is_valid_group_id
 from . import group_id_of
@@ -115,7 +116,11 @@ async def who(plugin, event, qq: str = ""):
     primary = plugin.player_status_view.primary_group_of(sid, group_id)
     user_list = [await plugin.player_status_view.build_row(sid, status, group_id=primary)]
     font_path = resolve_font_path('NotoSansHans-Regular.otf')
-    png = await render_user_list_bytes(plugin, event, user_list, font_path=font_path, proxy=plugin.proxy)
+    try:
+        png = await render_user_list_bytes(plugin, event, user_list, font_path=font_path, proxy=plugin.proxy)
+    except RenderBusyError:
+        yield event.plain_result(RENDER_BUSY_HINT)
+        return
     if png:
         yield image_bytes_result(event, png)
     else:
@@ -152,7 +157,11 @@ async def alllist(plugin, event, mode: str = "img"):
         return
     user_list = sort_rows_for_image(user_list)
     font_path = resolve_font_path('NotoSansHans-Regular.otf')
-    png = await render_user_list_bytes(plugin, event, user_list, font_path=font_path, proxy=plugin.proxy)
+    try:
+        png = await render_user_list_bytes(plugin, event, user_list, font_path=font_path, proxy=plugin.proxy)
+    except RenderBusyError:
+        yield event.plain_result(RENDER_BUSY_HINT)
+        return
     if png:
         yield image_bytes_result(event, png)
     else:

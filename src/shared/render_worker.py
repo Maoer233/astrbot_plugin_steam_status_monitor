@@ -18,6 +18,10 @@ class RenderBusyError(RuntimeError):
     """All render threads and waiting slots are occupied; retry later."""
 
 
+# 面向用户的统一提示：命令入口捕获 RenderBusyError 后回复，避免异常直接抛给框架。
+RENDER_BUSY_HINT = "图片渲染繁忙，请稍后再试。"
+
+
 class _RenderWorker:
     def __init__(self, max_workers: int, max_waiting: int) -> None:
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="steam-render")
