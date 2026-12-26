@@ -1,12 +1,14 @@
 """`/steam achievement_blacklist` 成就查询黑名单管理。"""
 import re
-import tempfile
 from datetime import datetime
 
 from ...domain.monitoring.game_filter import parse_appids
 from ...presentation.renderers.achievement_blacklist import render_achievement_blacklist_image
+from ...shared.config_policy import resolve_plugin_style
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
+from ...shared.message_images import image_bytes_result
+from ...shared.render_worker import run_render
 
 PAGE_SIZE = 20
 
@@ -136,15 +138,15 @@ async def achievement_blacklist(plugin, event, action: str = "", value: str = ""
             yield event.plain_result("成就黑名单为空。\n" + _HINT)
             return
         try:
-            img_bytes = render_achievement_blacklist_image(
+            img_bytes = await run_render(
+                render_achievement_blacklist_image,
                 entries,
                 title_suffix="",
                 font_path=resolve_font_path("NotoSansHans-Regular.otf"),
+                style=resolve_plugin_style(getattr(plugin, "config", None)),
+                version=getattr(plugin, "_plugin_version", None),
             )
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-                tmp.write(img_bytes)
-                tmp_path = tmp.name
-            yield event.image_result(tmp_path)
+            yield image_bytes_result(event, img_bytes)
         except Exception as exc:
             logger.error(f"[成就黑名单] 图片渲染失败: {exc}")
             yield event.plain_result(

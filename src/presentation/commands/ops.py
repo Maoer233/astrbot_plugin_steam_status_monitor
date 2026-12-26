@@ -2,17 +2,21 @@ import os
 import random
 import re
 import shutil
-import tempfile
 import time
-import traceback
 from datetime import datetime
-
-from PIL import Image as PILImage
 
 from ...presentation.renderers.game_end import render_game_end
 from ...presentation.renderers.game_start import render_game_start
+from ...shared.config_policy import (
+    STYLE_CLASSIC,
+    STYLE_GLASS,
+    VALID_RENDER_STYLES,
+    config_bool,
+    presence_channel_label,
+    resolve_plugin_style,
+)
 from ...presentation.renderers.owned_game import render_owned_game
-from ...presentation.renderers.image_crop import crop_image_auto
+from ...presentation.renderers.presence import render_presence
 from ...domain.monitoring.game_filter import (
     FILTER_MODE_BLACKLIST,
     FILTER_MODE_WHITELIST,
@@ -23,6 +27,7 @@ from ...domain.monitoring.game_filter import (
 from ...plugin.runtime_config import apply_hot_update
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
+from ...shared.message_images import image_bytes_result
 from ...shared.utils.notify_session import is_valid_group_id
 from . import group_id_of
 
@@ -35,6 +40,7 @@ HELP_TEXT = (
     "/steam list - 列出所有玩家状态\n"
     "/steam config - 查看当前配置\n"
     "/steam set [参数] [值] - 设置配置参数\n"
+    "/steam style [glass|classic] - 查看或一键切换全局图片渲染主题（毛玻璃/经典）\n"
     "/steam addid [SteamID] - 添加SteamID\n"
     "/steam delid [SteamID] - 删除SteamID\n"
     "/steam BL [AppID] - 强制加入游戏黑名单（多个用逗号/空格分隔，自动切换黑名单模式）\n"
@@ -68,22 +74,66 @@ HELP_TEXT = (
 
 
 async def config(plugin, event):
-    lines = []
-    hidden_keys = {"steam_api_key", "sgdb_api_key"}
-    for key, value in plugin.config.items():
-        if key in hidden_keys:
-            lines.append(f"{key}: ****** (已隐藏)")
-        else:
-            lines.append(f"{key}: {value}")
-    if hasattr(plugin, "smart_poll_intervals"):
-        intervals = plugin.smart_poll_intervals
-        lines.append(f"智能轮询间隔（分钟）: {intervals}（依次为[游戏中, 12分钟内, 12分钟~3小时, 3小时~24小时, 24~48小时, 超过48小时]）")
-    yield event.plain_result("当前配置：\n" + "\n".join(lines))
+    cfg = plugin.config
+    lines = [f"图片主题：{resolve_plugin_style(cfg)}", f"上下线通知通道：{presence_channel_label(cfg)}"]
+    for key, label in (
+        ("enable_user_online_notify", "上线提醒"),
+        ("enable_user_offline_notify", "下线提醒"),
+        ("enable_game_start_notify", "开始游戏提醒"),
+        ("enable_game_end_notify", "结束游戏提醒"),
+        ("enable_achievement_poll", "成就提醒"),
+        ("enable_owned_games_notify", "新入库提醒"),
+    ):
+        lines.append(f"{label}：{'开启' if config_bool(cfg, key) else '关闭'}")
+    yield event.plain_result("当前配置摘要：\n" + "\n".join(lines))
 
 
 async def set_config(plugin, event, key: str, value: str):
     _, msg = apply_hot_update(plugin, key, value)
     yield event.plain_result(msg)
+
+
+_STYLE_ALIASES = {
+    "glass": STYLE_GLASS,
+    "毛玻璃": STYLE_GLASS,
+    "极光": STYLE_GLASS,
+    "classic": STYLE_CLASSIC,
+    "经典": STYLE_CLASSIC,
+    "原版": STYLE_CLASSIC,
+}
+
+
+async def style(plugin, event, target_style: str = ""):
+    """查看或即时切换全局图片渲染主题（glass / classic）。"""
+    cfg = getattr(plugin, "config", None)
+    if cfg is None:
+        yield event.plain_result("插件配置不可用。")
+        return
+    token = str(target_style or "").strip().lower()
+    if not token:
+        current = resolve_plugin_style(cfg)
+        label = "毛玻璃极光 (glass)" if current == STYLE_GLASS else "经典原版 (classic)"
+        preference = "开启" if config_bool(cfg, "enable_presence_image") else "关闭"
+        yield event.plain_result(
+            f"当前图片渲染主题：{label}\n"
+            f"上下线通知通道：{presence_channel_label(cfg)}（上线／下线开关另行控制）\n"
+            f"上下线图片偏好：{preference}（仅 glass 且允许发图时生效）\n"
+            "切换用法：/steam style glass ｜ /steam style classic"
+        )
+        return
+    mapped = _STYLE_ALIASES.get(token)
+    if not mapped:
+        yield event.plain_result("无效主题，可选值：glass（毛玻璃）或 classic（经典）。")
+        return
+    ok, msg = apply_hot_update(plugin, "image_render_style", mapped)
+    if not ok:
+        yield event.plain_result(msg)
+        return
+    label = "毛玻璃极光 (glass)" if mapped == STYLE_GLASS else "经典原版 (classic)"
+    yield event.plain_result(
+        f"已切换全局图片渲染主题为：{label}\n"
+        f"上下线通知通道：{presence_channel_label(cfg)}（上线／下线开关另行控制）"
+    )
 
 
 _BL_TAIL_RE = re.compile(
@@ -265,9 +315,9 @@ async def rs(plugin, event):
     plugin.playing_sessions.clear()
     getattr(plugin, "_session_meta", {}).clear()
     plugin.group_recent_games.clear()
-    getattr(plugin, "_presence_online_since", {}).clear()
-    getattr(plugin, "_presence_pending_offline", {}).clear()
-    getattr(plugin, "_presence_settled_offline_at", {}).clear()
+    clear_presence = getattr(plugin, "_clear_presence_tracking", None)
+    if callable(clear_presence):
+        clear_presence()
     plugin.superpower.clear()
     plugin._game_name_cache.clear()
     plugin.achievement_poll_tasks.clear()
@@ -300,7 +350,56 @@ async def help(plugin, event):
     yield event.plain_result(HELP_TEXT)
 
 
-async def test_achievement_render(plugin, event, steamid: str, gameid: int, count: int = 3):
+def _resolve_preview_style(plugin, style_override: str = "") -> str:
+    token = str(style_override or "").strip().lower()
+    mapped = _STYLE_ALIASES.get(token, token)
+    if mapped in VALID_RENDER_STYLES:
+        return mapped
+    return resolve_plugin_style(getattr(plugin, "config", None))
+
+
+async def test_presence_render(
+    plugin,
+    event,
+    steamid: str,
+    kind: str = "online",
+    duration_min: float = 120,
+):
+    """测试用户上线/下线毛玻璃图片渲染效果。"""
+    try:
+        resolver = getattr(plugin, "resolve_steam_input", None)
+        sid = await resolver(steamid) if callable(resolver) else str(steamid).strip()
+        sid = sid or str(steamid).strip()
+        status = await plugin.fetch_player_status(sid)
+        player_name = plugin._resolve_bind_name(sid, status.get("name") if status else sid)
+        avatar_url = (status.get("avatarfull") or status.get("avatar") or "") if status else ""
+        norm_kind = "offline" if str(kind or "").strip().lower() in ("offline", "off", "下线", "离线") else "online"
+        online_minutes = None
+        if norm_kind == "offline":
+            try:
+                online_minutes = float(duration_min) if duration_min is not None and float(duration_min) >= 0 else None
+            except (TypeError, ValueError):
+                online_minutes = None
+        font_path = resolve_font_path("NotoSansHans-Regular.otf")
+        img_bytes = await render_presence(
+            plugin.data_dir,
+            sid,
+            player_name,
+            avatar_url,
+            norm_kind,
+            online_minutes=online_minutes,
+            event_time=int(time.time()),
+            proxy=getattr(plugin, "proxy", None),
+            version=getattr(plugin, "_plugin_version", None),
+            font_path=font_path,
+        )
+        yield image_bytes_result(event, img_bytes)
+    except Exception as exc:
+        logger.error("测试上下线图片渲染失败: %s", type(exc).__name__)
+        yield event.plain_result("渲染失败，请稍后重试。")
+
+
+async def test_achievement_render(plugin, event, steamid: str, gameid: int, count: int = 3, style: str = ""):
     player_name = steamid
     game_name = await plugin.get_chinese_game_name(gameid)
     group_id = plugin.GROUP_ID or 'default'
@@ -313,67 +412,56 @@ async def test_achievement_render(plugin, event, steamid: str, gameid: int, coun
     details = await plugin.achievement_monitor.get_achievement_details(
         group_id, gameid, lang="schinese", api_key=plugin.API_KEY, steamid=steamid
     )
+    if details and game_name:
+        for detail in details.values():
+            if isinstance(detail, dict):
+                detail.setdefault("game_name", game_name)
     count = max(1, min(count, len(achievements)))
     unlocked = set(random.sample(list(achievements), count))
     font_path = resolve_font_path('NotoSansHans-Regular.otf')
+    effective_style = _resolve_preview_style(plugin, style)
     try:
         img_bytes = await plugin.achievement_monitor.render_achievement_image(
             details, unlocked, player_name=player_name, font_path=font_path,
             steamid=steamid, appid=gameid, group_id=group_id,
+            style=effective_style,
+            version=getattr(plugin, "_plugin_version", None),
         )
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            tmp.write(img_bytes)
-            tmp_path = tmp.name
-        yield event.image_result(tmp_path)
+        yield image_bytes_result(event, img_bytes)
     except Exception as exc:
-        logger.error(f"成就图片渲染失败: {exc}\n{traceback.format_exc()}")
+        logger.error("成就图片渲染失败: %s", type(exc).__name__)
         msg = plugin.achievement_monitor.render_achievement_message(
             details, unlocked, player_name=player_name
         )
         yield event.plain_result(msg)
 
 
-async def test_game_start_render(plugin, event, steamid: str, gameid: int):
+async def test_game_start_render(plugin, event, steamid: str, gameid: int, style: str = ""):
     try:
         status = await plugin.fetch_player_status(steamid)
         player_name = plugin._resolve_bind_name(steamid, status.get("name") if status else steamid)
         avatar_url = status.get("avatarfull") or status.get("avatar") or "" if status else ""
         zh_game_name, en_game_name = await plugin.get_game_names(gameid)
-        logger.info(
-            f"[测试开始游戏渲染] steamid={steamid} gameid={gameid} player_name={player_name} "
-            f"avatar_url={avatar_url} zh_game_name={zh_game_name} en_game_name={en_game_name}"
-        )
         superpower = plugin.superpower.get(steamid)
-        print(f"[superpower] test_game_start_render superpower={superpower}")
         font_path = resolve_font_path('NotoSansHans-Regular.otf')
         online_count = await plugin.get_game_online_count(gameid)
+        effective_style = _resolve_preview_style(plugin, style)
         img_bytes = await render_game_start(
             plugin.data_dir, steamid, player_name, avatar_url, gameid, zh_game_name,
             api_key=plugin.API_KEY, superpower=superpower, sgdb_api_key=plugin.SGDB_API_KEY,
             font_path=font_path, sgdb_game_name=en_game_name, online_count=online_count, appid=gameid,
             proxy=plugin.proxy, version=plugin._plugin_version, sgdb_api_base=plugin.SGDB_API_BASE,
             steam_store_base=plugin.STEAM_STORE_BASE,
-        )
-        logger.info(
-            f"[测试开始游戏渲染] render_game_start 返回类型: {type(img_bytes)} "
-            f"长度: {len(img_bytes) if img_bytes else 'None'}"
+            style=effective_style,
+            auto_crop=effective_style == STYLE_CLASSIC,
         )
         if img_bytes:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-                tmp.write(img_bytes)
-                tmp_path = tmp.name
-            img = PILImage.open(tmp_path).convert("RGB")
-            cropped_img = crop_image_auto(img, bg_color=(51, 81, 66), threshold=15)
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp2:
-                cropped_img.save(tmp2, format="PNG")
-                tmp_path = tmp2.name
-            logger.info(f"[测试开始游戏渲染] 已保存裁剪图到 {tmp_path}")
-            yield event.image_result(tmp_path)
+            yield image_bytes_result(event, img_bytes)
         else:
             yield event.plain_result("渲染失败，未获取到图片数据。")
     except Exception as exc:
-        logger.error(f"测试开始游戏图片渲染失败: {exc}\n{traceback.format_exc()}")
-        yield event.plain_result(f"渲染异常: {exc}")
+        logger.error("测试开始游戏图片渲染失败: %s", type(exc).__name__)
+        yield event.plain_result("渲染失败，请稍后重试。")
 
 
 async def test_game_end_render(
@@ -384,6 +472,7 @@ async def test_game_end_render(
     duration_min: float = 120,
     end_time: str = None,
     tip_text: str = None,
+    style: str = "",
 ):
     try:
         status = await plugin.fetch_player_status(steamid)
@@ -420,26 +509,32 @@ async def test_game_end_render(
             else:
                 tip_text = "你已经和椅子合为一体，成为传说中的‘椅子精’了喵！"
         font_path = resolve_font_path('NotoSansHans-Regular.otf')
+        effective_style = _resolve_preview_style(plugin, style)
         img_bytes = await render_game_end(
             plugin.data_dir, steamid, player_name, avatar_url, gameid, zh_game_name,
             end_time_str, tip_text, duration_h, sgdb_api_key=plugin.SGDB_API_KEY,
             font_path=font_path, sgdb_game_name=en_game_name, appid=gameid,
             proxy=plugin.proxy, api_key=plugin.API_KEY,
+            version=getattr(plugin, "_plugin_version", None),
+            style=effective_style,
         )
         msg = f"👋 {player_name} 不玩 {zh_game_name} 了\n游玩时间 {duration_h:.1f}小时"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            tmp.write(img_bytes)
-            tmp_path = tmp.name
         yield event.plain_result(msg)
-        yield event.image_result(tmp_path)
+        yield image_bytes_result(event, img_bytes)
     except Exception as exc:
-        logger.error(f"测试游戏结束图片渲染失败: {exc}\n{traceback.format_exc()}")
-        yield event.plain_result(f"渲染异常: {exc}")
+        logger.error("测试游戏结束图片渲染失败: %s", type(exc).__name__)
+        yield event.plain_result("渲染失败，请稍后重试。")
 
 
-async def test_owned_render(plugin, event, steamid: str, appid: int, mode: str = ""):
-    '''测试新入库播报富卡渲染（mode=plain 时强制降级为无商店数据版本）'''
+async def test_owned_render(plugin, event, steamid: str, appid: int, mode: str = "", style: str = ""):
+    '''测试新入库播报富卡渲染（mode=plain 时强制降级为无商店数据版本；mode 也可直接传 glass/classic 预览样式）'''
     try:
+        # 兼容3参数快捷传法：/steam test_owned_render <sid> <appid> classic
+        mode_lower = str(mode or "").strip().lower()
+        if not style and mode_lower in _STYLE_ALIASES:
+            style = mode_lower
+            mode = ""
+        effective_style = _resolve_preview_style(plugin, style)
         status = await plugin.fetch_player_status(steamid)
         player_name = plugin._resolve_bind_name(steamid, status.get("name") if status else steamid)
         avatar_url = (status.get("avatarfull") or status.get("avatar")) if status else ""
@@ -462,14 +557,12 @@ async def test_owned_render(plugin, event, steamid: str, appid: int, mode: str =
             sgdb_api_base=plugin.SGDB_API_BASE, steam_store_base=plugin.STEAM_STORE_BASE,
             steam_api_base=plugin.STEAM_API_BASE, proxy=plugin.proxy,
             version=plugin._plugin_version,
+            style=effective_style,
         )
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            tmp.write(img_bytes)
-            tmp_path = tmp.name
-        yield event.image_result(tmp_path)
+        yield image_bytes_result(event, img_bytes)
     except Exception as exc:
-        logger.error(f"测试新入库卡片渲染失败: {exc}\n{traceback.format_exc()}")
-        yield event.plain_result(f"渲染异常: {exc}")
+        logger.error("测试新入库卡片渲染失败: %s", type(exc).__name__)
+        yield event.plain_result("渲染失败，请稍后重试。")
 
 
 async def fonts(plugin, event, param: str = ""):

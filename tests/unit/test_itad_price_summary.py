@@ -73,3 +73,28 @@ class ITADPriceSummaryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(89.4, summary["steam_low"])
         self.assertEqual(70, summary["steam_low_cut"])
+
+    async def test_steam_original_price_and_low_must_use_their_own_currencies(self):
+        client = ITADClient(api_key="test")
+        client.get_prices = AsyncMock(return_value={
+            "historyLow": {"all": {"amount": 5, "currency": "CAD"}},
+            "deals": [
+                {
+                    "shop": {"id": 61, "name": "Steam"},
+                    "price": {"amount": 10, "currency": "usd"},
+                    "regular": {"amount": 20, "currency": "EUR"},
+                    "storeLow": {"amount": 0, "currency": "GBP"},
+                    "cut": 50,
+                },
+                {"shop": {"name": "Seller A"}, "price": {"amount": 10, "currency": "USD"}},
+                {"shop": {"name": "Seller B"}, "price": {"amount": 12, "currency": "HKD"}},
+            ],
+        })
+        summary = await client.get_price_summary("sample", "US")
+
+        self.assertEqual((10, "USD"), (summary["current_price"], summary["currency"]))
+        self.assertIsNone(summary["current_regular"])
+        self.assertEqual((0, "GBP"), (summary["steam_low"], summary["steam_low_currency"]))
+        self.assertIsNone(summary["steam_low_cut"])
+        self.assertEqual((5, "CAD"), (summary["history_low"], summary["history_low_currency"]))
+        self.assertEqual(("Seller B", 12, "HKD"), (summary["cdk_shop"], summary["cdk_amount"], summary["cdk_currency"]))

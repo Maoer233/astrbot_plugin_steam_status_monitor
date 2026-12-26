@@ -6,11 +6,13 @@
 - 头像/头像框经 owned_game._open_or_none 统一处理，保留 RGBA 透明通道。
 """
 import asyncio
-import io
+from itertools import islice
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 
 from ...shared.fonts import load_truetype
+from ...shared.render_images import contain_size, encode_png, require_target_size
+from ...shared.render_worker import RenderBusyError, run_render
 from .game_detail import (
     STEAM_BORDER,
     STEAM_CARD,
@@ -34,6 +36,27 @@ from .owned_game import (
     _format_ts,
     _open_or_none,
 )
+from .glass_theme import (
+    COLOR_ONLINE,
+    STYLE_GLASS,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SUBTLE,
+    draw_alpha_line,
+    draw_glass_panel,
+    draw_glass_pill,
+    draw_version_watermark,
+    extract_accent_color,
+    fit_single_line,
+    load_glass_font,
+    normalize_render_style,
+    paste_glowing_avatar,
+    paste_rounded_image,
+    prepare_blurred_backdrop,
+    render_aurora_canvas,
+    text_width,
+    truncate_line,
+)
 
 BATCH_WIDTH = 820
 PAD = 22
@@ -51,6 +74,7 @@ FOOTER_H = 34
 ROW_GAP = 8
 DEFAULT_COVER_CONCURRENCY = 4
 MAX_COVER_CONCURRENCY = 8
+MAX_BATCH_ROWS = 20
 
 THUMB_TEXT_COLOR = (172, 219, 245, 255)
 WATERMARK_COLOR = (63, 82, 104, 255)
@@ -70,9 +94,215 @@ def _item_rows(items):
 def _cover_concurrency(value):
     try:
         limit = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         limit = DEFAULT_COVER_CONCURRENCY
     return max(1, min(MAX_COVER_CONCURRENCY, limit or DEFAULT_COVER_CONCURRENCY))
+
+
+def _render_owned_games_batch_glass(
+    player_name,
+    entries,
+    *,
+    page=1,
+    pages=1,
+    owned_count=0,
+    added_count=0,
+    added_at=None,
+    avatar=None,
+    avatar_frame=None,
+    covers=None,
+    start_index=1,
+    version=None,
+):
+    cover_list = list(islice(covers or (), MAX_BATCH_ROWS))
+    rows = _item_rows(entries)
+    outer_pad = 16
+    card_height = _batch_card_height(rows) + outer_pad * 2
+
+    try:
+        added_value = int(added_count or 0)
+    except (TypeError, ValueError, OverflowError):
+        added_value = 0
+    try:
+        owned_value = int(owned_count or 0)
+    except (TypeError, ValueError, OverflowError):
+        owned_value = 0
+
+    valid_covers = []
+    for cover in cover_list:
+        decoded = _open_or_none(cover)
+        if decoded is not None:
+            valid_covers.append(decoded)
+            if len(valid_covers) == 2:
+                break
+    first_cover = valid_covers[0] if valid_covers else None
+    second_cover = valid_covers[1] if len(valid_covers) > 1 else None
+    accent = extract_accent_color(first_cover if first_cover is not None else avatar, fallback=(56, 158, 218))
+    accent_sec = extract_accent_color(second_cover, fallback=(48, 154, 144)) if second_cover is not None else (48, 154, 144)
+    # 多款列表卡不再把首款单图放大铺满做底（避免背景被硬劈成三截色带），改用提取出的双主题色极光背景
+    canvas = render_aurora_canvas(
+        BATCH_WIDTH,
+        card_height,
+        accent_primary=accent,
+        accent_secondary=accent_sec,
+        cover_backdrop=None,
+    )
+    blurred_bg = prepare_blurred_backdrop(canvas, blur_radius=20)
+
+    px0, py0 = outer_pad, outer_pad
+    px1, py1 = BATCH_WIDTH - outer_pad - 1, card_height - outer_pad - 4
+    draw_glass_panel(
+        canvas,
+        (px0, py0, px1, py1),
+        radius=18,
+        tint=(212, 238, 255, 20),
+        sheen_top_alpha=34,
+        shadow=True,
+        preblurred_bg=blurred_bg,
+    )
+
+    font_sub = load_glass_font(14, weight="regular")
+    font_badge = load_glass_font(13, weight="bold")
+    font_row = load_glass_font(NAME_FONT_SIZE, weight="bold")
+    font_meta = load_glass_font(META_FONT_SIZE, weight="regular")
+    font_small = load_glass_font(11, weight="regular")
+
+    draw = ImageDraw.Draw(canvas)
+    hx = px0 + 20
+    hy = py0 + 18
+    paste_glowing_avatar(
+        canvas,
+        avatar,
+        (hx, hy),
+        AVATAR_SIZE,
+        circle=True,
+        halo_color=(116, 208, 255, 165),
+        halo_blur=8,
+        avatar_frame=avatar_frame,
+    )
+
+    badge_text = f"游戏库 {owned_value} 款"
+    badge_probe_w = text_width(draw, badge_text, font_badge) + 24
+    badge_x = px1 - 20 - badge_probe_w
+    badge_h = 26
+    draw_glass_pill(
+        canvas,
+        (badge_x, hy + (AVATAR_SIZE - badge_h) // 2),
+        badge_text,
+        font_badge,
+        text_color=(198, 246, 146, 255),
+        fill=(46, 98, 52, 115),
+        outline=(152, 224, 118, 120),
+        pad_x=12,
+        pad_y=4,
+    )
+
+    tx = hx + AVATAR_SIZE + 16
+    fitted_name, font_name = fit_single_line(
+        draw,
+        str(player_name or "Steam 玩家"),
+        max(120, badge_x - 16 - tx),
+        sizes=(22, 19, 17),
+        weight="bold",
+    )
+    draw.text((tx, hy + 6), fitted_name, font=font_name, fill=TEXT_PRIMARY)
+    draw.text(
+        (tx, hy + 38),
+        f"本次新入库 {added_value} 款",
+        font=font_sub,
+        fill=(*COLOR_ONLINE, 242),
+    )
+
+    div_y = hy + HEADER_H
+    draw_alpha_line(canvas, (hx, div_y, px1 - 20, div_y), fill=(180, 220, 255, 50), width=1)
+
+    rows_top = div_y + 14
+    name_line_h = max(1, draw.textbbox((0, 0), "Ag", font=font_row)[3])
+    meta_line_h = max(1, draw.textbbox((0, 0), "Ag", font=font_meta)[3])
+
+    for index, entry in enumerate(entries):
+        row_y = rows_top + index * (ROW_H + ROW_GAP)
+        rx0, rx1 = hx, px1 - 20
+        draw_glass_panel(
+            canvas,
+            (rx0, row_y, rx1, row_y + ROW_H),
+            radius=11,
+            tint=(255, 255, 255, 16),
+            sheen_top_alpha=18,
+            border_highlight=(255, 255, 255, 85),
+            border_muted=(210, 236, 255, 24),
+            border_width=1.0,
+            shadow=False,
+            preblurred_bg=blurred_bg,
+        )
+
+        thumb_x = rx0 + 10
+        thumb_y = row_y + (ROW_H - THUMB_H) // 2
+        cover = _open_or_none(cover_list[index]) if index < len(cover_list) else None
+        paste_rounded_image(
+            canvas,
+            cover if isinstance(cover, Image.Image) else None,
+            (thumb_x, thumb_y, thumb_x + THUMB_W, thumb_y + THUMB_H),
+            radius=7,
+            fit_mode="contain",
+            placeholder_text="STEAM",
+        )
+
+        appid = str(entry.get("appid") or "")[:32].strip()
+        gname = str(entry.get("name") or "").strip() or f"AppID {appid or '未知'}"
+        row_name_x = thumb_x + THUMB_W + 14
+        max_name_w = max(120, rx1 - 64 - row_name_x)
+        # 严格单行截断，绝不折成两行
+        name_text = truncate_line(draw, gname, font_row, max_name_w)
+        block_h = name_line_h + (meta_line_h + 3 if appid else 0)
+        text_top = row_y + max(0, (ROW_H - block_h) // 2)
+        draw.text((row_name_x, text_top), name_text, font=font_row, fill=TEXT_PRIMARY)
+        if appid:
+            draw.text(
+                (row_name_x, text_top + name_line_h + 3),
+                f"AppID {appid}",
+                font=font_meta,
+                fill=TEXT_MUTED,
+            )
+        draw.text(
+            (rx1 - 14, row_y + ROW_H / 2),
+            f"#{start_index + index}",
+            font=font_meta,
+            fill=TEXT_SUBTLE,
+            anchor="rm",
+        )
+
+    if not entries:
+        draw.text(
+            (BATCH_WIDTH / 2, rows_top + ROW_H / 2),
+            "暂无新入库游戏",
+            font=font_sub,
+            fill=TEXT_MUTED,
+            anchor="mm",
+        )
+
+    footer_y = py1 - 24
+    if added_at:
+        added_text = _format_ts(added_at)
+        if added_text:
+            draw.text((hx, footer_y), f"入库时间 {added_text}", font=font_small, fill=TEXT_SUBTLE)
+
+    try:
+        page_no = int(page or 1)
+        page_total = int(pages or 1)
+    except (TypeError, ValueError, OverflowError):
+        page_no, page_total = 1, 1
+    if page_total > 1:
+        draw.text(
+            (px1 - 20, footer_y),
+            f"第 {page_no}/{page_total} 页",
+            font=font_small,
+            fill=TEXT_SUBTLE,
+            anchor="ra",
+        )
+
+    draw_version_watermark(canvas, version, right_pad=10, bottom_pad=3)
+    return canvas.convert("RGB")
 
 
 def render_owned_games_batch_image(
@@ -89,6 +319,7 @@ def render_owned_games_batch_image(
     covers=None,
     start_index=1,
     version=None,
+    style="classic",
 ):
     """同步绘制（纯内存，无网络无 IO）。
 
@@ -96,17 +327,34 @@ def render_owned_games_batch_image(
     covers: list[Image | None]，与 items 等长；None / 缺项 / 该位为 None 时画占位块。
     返回 PIL.Image（RGB）。
     """
-    entries = [item if isinstance(item, dict) else {} for item in (items or [])]
-    cover_list = list(covers) if covers else []
+    entries = [item if isinstance(item, dict) else {} for item in islice(items or (), MAX_BATCH_ROWS)]
+    avatar = _open_or_none(avatar)
+    avatar_frame = _open_or_none(avatar_frame)
+    if normalize_render_style(style, default="classic") == STYLE_GLASS:
+        return _render_owned_games_batch_glass(
+            player_name,
+            entries,
+            page=page,
+            pages=pages,
+            owned_count=owned_count,
+            added_count=added_count,
+            added_at=added_at,
+            avatar=avatar,
+            avatar_frame=avatar_frame,
+            covers=covers,
+            start_index=start_index,
+            version=version,
+        )
+    cover_list = list(islice(covers or (), MAX_BATCH_ROWS))
     rows = _item_rows(entries)
     card_height = _batch_card_height(rows)
     try:
         added_value = int(added_count or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         added_value = 0
     try:
         owned_value = int(owned_count or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         owned_value = 0
 
     font_name = load_truetype("NotoSansHans-Medium.otf", 22)
@@ -138,7 +386,7 @@ def render_owned_games_batch_image(
     rows_top = PAD + HEADER_H + 16
     footer_top = rows_top + rows * ROW_H + (rows - 1) * ROW_GAP + 12
 
-    image = Image.new("RGBA", (BATCH_WIDTH, card_height), STEAM_PAGE + (255,))
+    image = Image.new("RGBA", require_target_size((BATCH_WIDTH, card_height)), STEAM_PAGE + (255,))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle(
         (0, 0, BATCH_WIDTH - 1, card_height - 1),
@@ -195,13 +443,10 @@ def render_owned_games_batch_image(
             (THUMB_X, thumb_y, THUMB_X + THUMB_W, thumb_y + THUMB_H),
             fill=COVER_PLACEHOLDER + (255,), outline=STEAM_BORDER + (255,),
         )
-        cover = cover_list[index] if index < len(cover_list) else None
+        cover = _open_or_none(cover_list[index]) if index < len(cover_list) else None
         if isinstance(cover, Image.Image):
             try:
-                fitted = ImageOps.contain(
-                    cover.convert("RGB"), (THUMB_W - 2, THUMB_H - 2),
-                    method=Image.Resampling.LANCZOS,
-                )
+                fitted = cover.resize(contain_size(cover.size, (THUMB_W - 2, THUMB_H - 2)), Image.Resampling.LANCZOS)
                 image.alpha_composite(
                     fitted.convert("RGBA"),
                     (
@@ -217,7 +462,7 @@ def render_owned_games_batch_image(
                 font=font_thumb, fill=THUMB_TEXT_COLOR, anchor="mm",
             )
 
-        appid = str(entry.get("appid") or "").strip()
+        appid = str(entry.get("appid") or "")[:32].strip()
         game_name = str(entry.get("name") or "").strip() or f"AppID {appid or '未知'}"
         name_text = _wrap(measure, game_name, font_row, NAME_MAX_W, max_lines=1)[0]
         block_h = name_line_h + (meta_line_h + 2 if appid else 0)
@@ -252,7 +497,7 @@ def render_owned_games_batch_image(
 
     watermark_x = BATCH_WIDTH - 14
     if version:
-        v_text = f"v{version}"
+        v_text = truncate_line(draw, f"v{str(version)[:64]}", font_watermark, BATCH_WIDTH // 3)
         v_w = draw.textbbox((0, 0), v_text, font=font_watermark)[2]
         watermark_x = BATCH_WIDTH - v_w - 14
         draw.text((watermark_x, footer_text_y), v_text,
@@ -261,7 +506,7 @@ def render_owned_games_batch_image(
     try:
         page_no = int(page or 1)
         page_total = int(pages or 1)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         page_no, page_total = 1, 1
     if page_total > 1:
         draw.text(
@@ -302,15 +547,13 @@ async def _resolve_cover(
     path = await get_horizontal_cover_path(
         data_dir, key, appid=appid, proxy=proxy, steam_store_base=steam_store_base,
     )
-    image = _open_or_none(path)
-    if image is not None:
-        return image
-    path = await get_cover_path(
+    if path:
+        return path
+    return await get_cover_path(
         data_dir, key, game_name, sgdb_api_key=sgdb_api_key,
         appid=appid, proxy=proxy, api_key=api_key,
         sgdb_api_base=sgdb_api_base, steam_api_base=steam_api_base,
     )
-    return _open_or_none(path)
 
 
 async def render_owned_games_batch(
@@ -334,12 +577,13 @@ async def render_owned_games_batch(
     version=None,
     page_size=0,
     cover_concurrency=DEFAULT_COVER_CONCURRENCY,
+    style="classic",
 ):
     """异步入口：并发取头像/头像框/本页封面后绘制，返回 PNG bytes。
 
     page_size 用于推算本页起始序号（跨页连续编号）；不传则按本页行数推算。
     """
-    entries = [item if isinstance(item, dict) else {} for item in (items or [])]
+    entries = [item if isinstance(item, dict) else {} for item in islice(items or (), MAX_BATCH_ROWS)]
     if added_count is None:
         added_count = len(entries)
     limit = _cover_concurrency(cover_concurrency)
@@ -354,7 +598,7 @@ async def render_owned_games_batch(
                     sgdb_api_base=sgdb_api_base, steam_store_base=steam_store_base,
                     steam_api_base=steam_api_base, proxy=proxy,
                 )
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, RenderBusyError):
                 raise
             except Exception:
                 return None
@@ -362,7 +606,7 @@ async def render_owned_games_batch(
     async def one_frame():
         try:
             return await _resolve_frame(data_dir, sid, proxy)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, RenderBusyError):
             raise
         except Exception:
             return None
@@ -376,38 +620,28 @@ async def render_owned_games_batch(
 
     avatar_value = results[0]
     frame_value = results[1]
-    covers = []
-    for value in results[2:]:
-        if isinstance(value, BaseException):
-            covers.append(None)
-            continue
-        covers.append(_open_or_none(value))
+    for value in results:
+        if isinstance(value, RenderBusyError):
+            raise value
+    covers = results[2:]
 
     # 序号跨页连续：按每页容量推算本页起始序号，末页只有 partial 行也不会错位。
     # 调用方不传 page_size 时退化为「按本页行数推算」，仍优于每页从 #1 重来。
     per_page = len(entries)
     try:
         declared = int(page_size or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         declared = 0
     if declared > 0:
         per_page = declared
     start_index = (max(1, int(page or 1)) - 1) * max(1, per_page) + 1
 
-    image = render_owned_games_batch_image(
-        player_name,
-        entries,
-        page=page,
-        pages=pages,
-        owned_count=owned_count,
-        added_count=added_count,
-        added_at=added_at,
-        avatar=_open_or_none(avatar_value),
-        avatar_frame=_open_or_none(frame_value),
-        covers=covers,
-        start_index=start_index,
-        version=version,
-    )
-    output = io.BytesIO()
-    image.save(output, format="PNG", optimize=True)
-    return output.getvalue()
+    return await run_render(_render_batch_png, player_name, entries,
+                            page=page, pages=pages, owned_count=owned_count,
+                            added_count=added_count, added_at=added_at,
+                            avatar=avatar_value, avatar_frame=frame_value, covers=covers,
+                            start_index=start_index, version=version, style=style)
+
+
+def _render_batch_png(*args, **kwargs):
+    return encode_png(render_owned_games_batch_image(*args, **kwargs), optimize=True)

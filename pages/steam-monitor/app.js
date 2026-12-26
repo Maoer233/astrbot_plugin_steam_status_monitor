@@ -501,10 +501,16 @@ function safeImageUrl(value){
   return""
 }
 
-const SL={steam_api_key:"Steam Web API密钥",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表新版渲染风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",rank_push_hour:"排行榜推送小时",rank_push_minute:"排行榜推送分钟",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
-const SO=["steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","rank_push_hour","rank_push_minute","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
-const BK=["detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
+const SL={steam_api_key:"Steam Web API密钥",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",detailed_poll_log:"详细轮询日志",image_render_style:"全局图片渲染主题",enable_presence_image:"上下线通知发送图片",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表经典模式新版风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",rank_push_hour:"排行榜推送小时",rank_push_minute:"排行榜推送分钟",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
+const SO=["steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","fixed_poll_interval","smart_poll_intervals","retry_times","max_group_size","image_render_style","enable_presence_image","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","enable_achievement_poll","enable_steam_style","notify_send_text","notify_send_image","notify_quiet_hours","detailed_poll_log","game_filter_mode","game_filter_ids","rank_push_hour","rank_push_minute","enable_proxy","proxy_url","cache_avatar_hours","cache_avatar_frame_hours","enable_owned_games_notify","owned_games_notify_style","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify","owned_games_ignore_appids"];
+SL.ssl_ca_file="自定义 CA 证书文件";
+SO.push("ssl_ca_file");
+const BK=["detailed_poll_log","enable_presence_image","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify","enable_proxy"];
 const SELV={
+  image_render_style:[
+    {v:"glass",t:"毛玻璃极光（默认）"},
+    {v:"classic",t:"经典原版"}
+  ],
   game_filter_mode:[{v:"全部游戏",t:"全部游戏"},{v:"白名单",t:"白名单"},{v:"黑名单",t:"黑名单"}],
   owned_games_notify_style:[
     {v:"auto",t:"自动（按数量决定）"},
@@ -520,8 +526,8 @@ async function renderQQOfficial(){
       <div class="flex-between mb-20"><div><div class="card-title">基础接入配置</div><p class="form-help">配置仅保存在当前插件中；密钥读取时自动脱敏。修改后建议重载插件。</p></div><label class="toggle"><input type="checkbox" id="qq-official-enabled" ${data.qq_official_enabled?"checked":""}><span class="slider"></span></label></div>
       <div class="settings-grid">
         <div class="form-group"><label class="form-label" for="qq-appid">机器人 AppID</label><input id="qq-appid" class="form-input" inputmode="numeric" maxlength="20" value="${escapeAttr(data.qq_official_appid||"")}" placeholder="QQ 开放平台 AppID"><p class="form-help">5 至 20 位数字。</p></div>
-        <div class="form-group"><label class="form-label" for="qq-secret">机器人密钥</label><div class="secret-input"><input id="qq-secret" class="form-input" type="password" maxlength="256" value="${escapeAttr(data.qq_official_secret||"")}" placeholder="QQ 开放平台机器人密钥"><button class="btn btn-sm" type="button" onclick="toggleQQSecret()">显示/隐藏</button></div><p class="form-help">保留脱敏值不会覆盖现有密钥。</p></div>
-        <div class="form-group settings-span"><label class="form-label" for="qq-callback">回调地址</label><input id="qq-callback" class="form-input" type="url" value="${escapeAttr(data.qq_official_callback_url||"")}" placeholder="https://example.com/qq/webhook"><p class="form-help">仅 Webhook 接入需要，必须是完整 HTTP/HTTPS 地址。</p></div>
+        <div class="form-group"><label class="form-label" for="qq-secret">机器人密钥</label><input id="qq-secret" class="form-input" type="password" maxlength="256" autocomplete="new-password" placeholder="${data.qq_official_secret?"已配置，留空保留":"QQ 开放平台机器人密钥"}"><label class="form-help"><input type="checkbox" id="qq-clear-secret"> 清空已保存的密钥（需关闭接入）</label></div>
+        <div class="form-group settings-span"><label class="form-label" for="qq-callback">回调地址</label><input id="qq-callback" class="form-input" type="url" placeholder="${data.qq_official_callback_url?"已配置，留空保留":"https://example.com/qq/webhook"}"><p class="form-help">仅 Webhook 接入需要，必须是完整 HTTP/HTTPS 地址。</p><label class="form-help"><input type="checkbox" id="qq-clear-callback"> 清空已保存的回调地址</label></div>
         <div class="form-group"><label class="form-label" for="qq-format">消息格式</label><select id="qq-format" class="form-input"><option value="plain" ${data.qq_official_message_format==="plain"?"selected":""}>纯文本（plain）</option><option value="markdown" ${data.qq_official_message_format==="markdown"?"selected":""}>Markdown</option></select></div>
       </div>
     </div>
@@ -535,40 +541,78 @@ async function renderQQOfficial(){
       </div>
       <div class="settings-actions"><button class="btn btn-primary" type="button" onclick="saveQQOfficial()">保存配置</button><button class="btn btn-danger" type="button" onclick="resetQQOfficial()">恢复默认</button></div>
     </div>`;
+  qqSettingsInitial=collectQQSettings();
 }
 function qqMenuCommandRow(item,index){return `<div class="qq-menu-command" data-index="${index}"><input class="form-input qq-menu-command-name" maxlength="100" value="${escapeAttr(item.command||"")}" placeholder="/steam help"><input class="form-input qq-menu-command-desc" maxlength="100" value="${escapeAttr(item.description||"")}" placeholder="菜单中显示的说明"><div class="qq-menu-command-actions"><button class="btn btn-sm" type="button" title="上移" onclick="moveQQMenuCommand(this,-1)">↑</button><button class="btn btn-sm" type="button" title="下移" onclick="moveQQMenuCommand(this,1)">↓</button><button class="btn btn-sm btn-danger" type="button" onclick="removeQQMenuCommand(this)">删除</button></div></div>`}
 window.addQQMenuCommand=()=>{const list=document.getElementById("qq-menu-commands");if(list.children.length>=20){toast("菜单指令最多 20 项","error");return}list.insertAdjacentHTML("beforeend",qqMenuCommandRow({},list.children.length))};
 window.removeQQMenuCommand=button=>button.closest(".qq-menu-command").remove();
 window.moveQQMenuCommand=(button,direction)=>{const row=button.closest(".qq-menu-command");const target=direction<0?row.previousElementSibling:row.nextElementSibling;if(target)row.parentNode.insertBefore(direction<0?row:target,direction<0?target:row)};
 function collectQQMenuCommands(){return [...document.querySelectorAll(".qq-menu-command")].map(row=>({command:row.querySelector(".qq-menu-command-name").value.trim(),description:row.querySelector(".qq-menu-command-desc").value.trim()})).filter(item=>item.command||item.description)}
-window.toggleQQSecret=()=>{const input=document.getElementById("qq-secret");input.type=input.type==="password"?"text":"password"};
+function collectQQSettings(){
+  const field=id=>document.getElementById(id);
+  return {qq_official_enabled:field("qq-official-enabled").checked,qq_official_appid:field("qq-appid").value.trim(),qq_official_message_format:field("qq-format").value,qq_menu_enabled:field("qq-menu-enabled").checked,qq_menu_scope:field("qq-menu-scope").value,qq_menu_group_openids:field("qq-openids").value,qq_menu_commands:collectQQMenuCommands()};
+}
+let qqSettingsInitial={};
 window.saveQQOfficial=async()=>{
-  const appid=document.getElementById("qq-appid").value.trim();
-  const callback=document.getElementById("qq-callback").value.trim();
-  if(appid&&!/^\d{5,20}$/.test(appid)){toast("AppID 必须为 5 至 20 位数字","error");return}
-  if(callback&&!/^https?:\/\//i.test(callback)){toast("回调地址必须以 http:// 或 https:// 开头","error");return}
-  const menuCommands=collectQQMenuCommands();
-  if(menuCommands.some(item=>!item.command.startsWith("/")||!item.description)){toast("每个菜单项都需要以 / 开头的指令和说明","error");return}
-  const payload={qq_official_enabled:document.getElementById("qq-official-enabled").checked,qq_official_appid:appid,qq_official_secret:document.getElementById("qq-secret").value.trim(),qq_official_callback_url:callback,qq_official_message_format:document.getElementById("qq-format").value,qq_menu_enabled:document.getElementById("qq-menu-enabled").checked,qq_menu_scope:document.getElementById("qq-menu-scope").value,qq_menu_group_openids:document.getElementById("qq-openids").value,qq_menu_commands:menuCommands};
+  const next=collectQQSettings();
+  const field=id=>document.getElementById(id);
+  const callback=field("qq-callback").value.trim(),secret=field("qq-secret").value.trim();
+  if(next.qq_official_appid&&!/^\d{5,20}$/.test(next.qq_official_appid)){toast("AppID 必须为 5 至 20 位数字","error");return}
+  if(next.qq_menu_commands.some(item=>!item.command.startsWith("/")||!item.description)){toast("每个菜单项都需要以 / 开头的指令和说明","error");return}
+  const payload=Object.fromEntries(Object.entries(next).filter(([key,value])=>JSON.stringify(value)!==JSON.stringify(qqSettingsInitial[key])));
+  for(const [key,clear,value] of [["secret",field("qq-clear-secret").checked,secret],["callback",field("qq-clear-callback").checked,callback]]){
+    if(clear&&value){toast("不能同时清空并填写新值","error");return}
+    if(clear)payload[`clear_${key}`]=true;
+    else if(value)payload[key==="callback"?"qq_official_callback_url":"qq_official_secret"]=value;
+  }
   try{const result=await API.post("/api/qq-official/settings",payload);if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
 };
 window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空。"))return;try{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")}catch(error){toast(error.message||"重置失败","error")}};
 const IK=["fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","rank_push_hour","rank_push_minute","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
-const SK=["smart_poll_intervals","proxy_url","game_filter_ids","notify_quiet_hours"];const SEK=["steam_api_key","sgdb_api_key"];
+const WRITE_ONLY=new Set(["steam_api_key","sgdb_api_key","steam_api_base","steam_store_base","sgdb_api_base","proxy_url","ssl_ca_file"]);
 async function renderSettings(){
   const data=await API.get("/api/settings");const c=document.getElementById("content");
   let h='<h2 class="page-title">插件设置</h2><div class="card">';
   for(const k of SO){const l=SL[k]||k;
-    if(SEK.includes(k))h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" type="password"></div>`;
-    else if(SELV[k]){h+=`<div class="form-group"><label class="form-label">${l}</label><select id="cfg-${k}" class="form-input">${SELV[k].map(o=>`<option value="${escapeAttr(o.v)}" ${String(data[k])===String(o.v)?"selected":""}>${escapeHtml(o.t)}</option>`).join("")}</select></div>`}
-    else if(BK.includes(k))h+=`<div class="form-group"><label class="flex gap-8" style="align-items:center;cursor:pointer"><label class="toggle"><input type="checkbox" id="cfg-${k}" ${data[k]?"checked":""}><span class="slider"></span></label><span>${l}</span></label></div>`;
-    else if(IK.includes(k))h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" type="number" value="${escapeAttr(data[k]??"")}"></div>`;
-    else h+=`<div class="form-group"><label class="form-label">${l}</label><input id="cfg-${k}" class="form-input" value="${escapeAttr(data[k]??"")}"></div>`}
-  h+='<button class="btn btn-primary mt-8" onclick="saveSet()">保存全部设置</button></div>';
+    if(WRITE_ONLY.has(k))h+=`<div class="form-group"><label class="form-label" for="cfg-${k}">${l}</label><input id="cfg-${k}" class="form-input" type="${k.endsWith("_key")||k==="proxy_url"?"password":"text"}" autocomplete="off" placeholder="${data.configured_fields?.includes(k)?"已配置，留空保留":"未配置"}"><label class="form-help"><input type="checkbox" id="cfg-clear-${k}"> 清空已保存的${l}</label></div>`;
+    else if(SELV[k]){h+=`<div class="form-group"><label class="form-label" for="cfg-${k}">${l}</label><select id="cfg-${k}" class="form-input">${SELV[k].map(o=>`<option value="${escapeAttr(o.v)}" ${String(data[k])===String(o.v)?"selected":""}>${escapeHtml(o.t)}</option>`).join("")}</select></div>`}
+    else if(BK.includes(k))h+=`<div class="form-group"><label class="flex gap-8" style="align-items:center;cursor:pointer"><span class="toggle"><input type="checkbox" id="cfg-${k}" ${data[k]?"checked":""}><span class="slider"></span></span><span>${l}</span></label></div>`;
+    else if(IK.includes(k))h+=`<div class="form-group"><label class="form-label" for="cfg-${k}">${l}</label><input id="cfg-${k}" class="form-input" type="number" value="${escapeAttr(data[k]??"")}"></div>`;
+    else h+=`<div class="form-group"><label class="form-label" for="cfg-${k}">${l}</label><input id="cfg-${k}" class="form-input" value="${escapeAttr(data[k]??"")}"></div>`}
+  h+='<p class="form-help" id="presence-channel-summary"></p><button class="btn btn-primary mt-8" onclick="saveSet()">保存更改</button></div>';
   h+=`<details class="card settings-collapsible" id="permission-settings"><summary><span><span class="mdi mdi-shield-account"></span> 指令权限</span><span class="summary-hint">按指令设置 admin / member</span></summary><div id="permission-settings-body" class="collapsible-body"><p class="permission-help">展开后读取 AstrBot 当前权限配置。</p></div></details>`;
   c.innerHTML=h;
   const permissionDetails=document.getElementById("permission-settings");permissionDetails.addEventListener("toggle",()=>{if(permissionDetails.open&&!permissionDetails.dataset.loaded){permissionDetails.dataset.loaded="1";loadPermissionSettings()}});
-  window.saveSet=async()=>{const p={};BK.forEach(k=>p[k]=document.getElementById(`cfg-${k}`).checked);SEK.forEach(k=>{const v=document.getElementById(`cfg-${k}`).value;if(v)p[k]=v});p.enable_proxy=document.getElementById("cfg-enable_proxy").checked;IK.forEach(k=>p[k]=parseInt(document.getElementById(`cfg-${k}`).value)||0);SK.forEach(k=>p[k]=document.getElementById(`cfg-${k}`).value);Object.keys(SELV).forEach(k=>{const el=document.getElementById(`cfg-${k}`);if(el)p[k]=el.value});const r=await API.post("/api/settings/update",p);if(r.ok)toast("已保存，部分需重启生效");else toast(r.error||"失败","error")};
+  const field=k=>document.getElementById(`cfg-${k}`);
+  const value=k=>BK.includes(k)?field(k).checked:field(k).value;
+  const initial=Object.fromEntries(SO.map(k=>[k,value(k)]));
+  const updatePresenceSummary=()=>{
+    const glass=value("image_render_style")==="glass";
+    const image=glass&&value("enable_presence_image")&&value("notify_send_image");
+    const text=value("notify_send_text");
+    const mode=image?(text?"图文":"仅图"):(text?"仅文":"不推送");
+    document.getElementById("presence-channel-summary").textContent=`上下线通知通道：${mode}。上线、下线开关另行控制；图片偏好只在 glass 且允许发图时生效。`;
+  };
+  for(const k of ["image_render_style","enable_presence_image","notify_send_image","notify_send_text"])field(k).addEventListener("change",updatePresenceSummary);
+  updatePresenceSummary();
+  window.saveSet=async()=>{
+    const patch={},clear=[];
+    for(const k of SO){
+      const next=value(k);
+      if(WRITE_ONLY.has(k)){
+        const remove=document.getElementById(`cfg-clear-${k}`).checked;
+        if(remove&&next.trim()){toast("不能同时清空并填写新值","error");return}
+        if(remove)clear.push(k);
+        else if(next.trim())patch[k]=next.trim();
+      }else if(next!==initial[k]){
+        if(IK.includes(k)&&(!next.trim()||!Number.isSafeInteger(Number(next)))){toast(`${SL[k]}必须是整数`,"error");return}
+        patch[k]=IK.includes(k)?Number(next):next;
+      }
+    }
+    if(clear.length)patch.clear_fields=clear;
+    if(!Object.keys(patch).length){toast("没有需要保存的更改");return}
+    try{const r=await API.post("/api/settings/update",patch);if(r.ok){toast("已保存；现有网络连接的更改可能需重载插件");await renderSettings()}else toast(r.error||"失败","error")}catch(error){toast(error.message||"保存失败","error")}
+  };
 }
 
 // ====== Test ======

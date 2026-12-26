@@ -2,9 +2,9 @@ import ssl
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from src.shared.logging import format_exception, redact_sensitive, register_sensitive_values
+from src.shared.logging import RedactingLogger, format_exception, redact_sensitive, register_sensitive_values
 from src.shared.network import configure_tls, get_ssl_ca_file, httpx_client_kwargs, requests_verify
 
 
@@ -22,6 +22,21 @@ class LoggingTests(unittest.TestCase):
         self.assertNotIn("private-api-key", redacted)
         self.assertNotIn("token-value", redacted)
         self.assertIn("******", redacted)
+
+    def test_logger_redacts_embedded_url_and_exception_before_delegating(self):
+        delegate = Mock()
+        logger = RedactingLogger(delegate)
+        url = "socks5://demo:synthetic-proxy-password@proxy.invalid:1080"
+        try:
+            raise RuntimeError("Connection failed through " + url + "?token=synthetic-token")
+        except RuntimeError:
+            logger.exception("Request %d (%s) failed", 17, url)
+        args, kwargs = delegate.error.call_args
+        assert kwargs == {}
+        assert "Request 17" in args[0] and "RuntimeError" in args[0]
+        assert "proxy.invalid:1080" in args[0]
+        assert "synthetic-proxy-password" not in args[0]
+        assert "synthetic-token" not in args[0]
 
     def test_format_exception_keeps_type_when_message_is_empty(self):
         empty_timeout = type("ConnectTimeout", (Exception,), {})("")

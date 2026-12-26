@@ -20,9 +20,10 @@ class FakePlugin(SessionQuitMixin, StatusChangeTrackingMixin):
         self.playing_sessions = {}
         self._session_meta = {}
         self._pending_end_notifications = {}
+        self.notify_sessions = {"g1": "test:GroupMessage:101", "g2": "test:GroupMessage:102"}
         self._presence_online_since = {}
         self._presence_pending_offline = {}
-        self._presence_settled_offline_at = {}
+        self._presence_known_online = {}
         self.running_groups = {"g1"}
         self.achievement_poll_tasks = {}
         self.achievement_snapshots = {}

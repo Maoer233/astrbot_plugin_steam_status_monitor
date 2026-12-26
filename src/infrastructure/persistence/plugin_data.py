@@ -1,8 +1,11 @@
 from datetime import datetime, timedelta
 import json
+import math
 import os
+import tempfile
 import time
 
+from ...domain.monitoring.presence import PRESENCE_OFFLINE_DEBOUNCE_SECONDS, PRESENCE_PENDING_MAX_STALE_SECONDS
 from ...shared.logging import logger
 from ...shared.utils.notify_session import (
     build_group_notify_session,
@@ -11,6 +14,43 @@ from ...shared.utils.notify_session import (
 )
 
 _STALE_STATE_THRESHOLD = 3600
+_PRESENCE_STATE_FILE = "presence_state.json"
+_PRESENCE_SCHEMA_VERSION = 1
+
+
+def _presence_number(value):
+    """Accept finite, non-negative JSON numbers (not booleans or strings)."""
+    if type(value) not in (float, int) or value < 0:
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _presence_pending_item(item, now):
+    if not isinstance(item, dict):
+        return None
+    detected = _presence_number(item.get("detected_at"))
+    deadline = _presence_number(item.get("deadline"))
+    raw_seen = item.get("last_seen_offline_at")
+    last_seen = detected if raw_seen is None else _presence_number(raw_seen)
+    if detected is None or deadline is None or last_seen is None:
+        return None
+    if not detected <= last_seen <= now or deadline < detected + PRESENCE_OFFLINE_DEBOUNCE_SECONDS:
+        return None
+    started = _presence_number(item.get("online_since"))
+    if started is not None and started > detected:
+        started = None
+    return {
+        "detected_at": detected,
+        "deadline": deadline,
+        "last_seen_offline_at": last_seen,
+        "online_since": started,
+        "online_minutes": _presence_number(item.get("online_minutes")),
+        "name": item["name"] if isinstance(item.get("name"), str) else "",
+        "avatar_url": item["avatar_url"] if isinstance(item.get("avatar_url"), str) else "",
+    }
 
 
 class PersistenceMixin:
@@ -99,50 +139,105 @@ class PersistenceMixin:
                     json.dump(self.session_service.dump(), f, ensure_ascii=False)
             except Exception as e:
                 logger.warning(f"保存首次迁移的 playing_sessions 失败: {e}")
-        # 在线起始时间（presence）：离线推送"本次在线"时长的数据源，跨重启保持计时
-        online_since = self._load_plain_json("presence_online_since.json")
-        self._presence_online_since = (
-            {str(key): value for key, value in online_since.items() if isinstance(value, (int, float))}
-            if isinstance(online_since, dict)
-            else {}
-        )
-        # 下线防抖待定（presence）：180 秒确认窗内重启不丢，重启后由主循环继续结算
-        pending = self._load_plain_json("presence_pending_offline.json")
-        self._presence_pending_offline = (
-            {str(key): value for key, value in pending.items() if isinstance(value, dict)}
-            if isinstance(pending, dict)
-            else {}
-        )
+        self._load_presence_state()
 
-    def _load_plain_json(self, filename, default=None):
-        """加载 data 目录下的全局 JSON 文件；缺失/损坏返回 default。"""
-        path = os.path.join(self.data_dir, filename)
+    def _load_legacy_presence_file(self, filename):
         try:
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception as e:
-            logger.warning(f"加载 {filename} 失败: {e}")
-        return {} if default is None else default
+            with open(os.path.join(self.data_dir, filename), "r", encoding="utf-8") as stream:
+                payload = json.load(stream)
+            if not isinstance(payload, dict):
+                raise ValueError("invalid document shape")
+            return payload
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, RecursionError) as exc:
+            logger.warning("[Presence] 加载旧文件 %s 失败 (%s)", filename, type(exc).__name__)
+            return {}
 
-    def _save_plain_json(self, filename, data):
-        """保存 data 目录下的全局 JSON 文件。"""
+    def _load_presence_state(self):
+        path = os.path.join(self.data_dir, _PRESENCE_STATE_FILE)
+        rewrite = False
         try:
-            with open(os.path.join(self.data_dir, filename), "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-        except Exception as e:
-            logger.warning(f"保存 {filename} 失败: {e}")
+            with open(path, "r", encoding="utf-8") as stream:
+                payload = json.load(stream)
+            if (
+                not isinstance(payload, dict)
+                or type(payload.get("schema_version")) is not int
+                or payload["schema_version"] != _PRESENCE_SCHEMA_VERSION
+                or not isinstance(payload.get("online_since"), dict)
+                or not isinstance(payload.get("pending_offline"), dict)
+            ):
+                raise ValueError("invalid Presence schema")
+            online_since, pending = payload["online_since"], payload["pending_offline"]
+        except FileNotFoundError:
+            # The new file is the migration marker; leave both legacy files untouched.
+            online_since = self._load_legacy_presence_file("presence_online_since.json")
+            pending = self._load_legacy_presence_file("presence_pending_offline.json")
+            rewrite = True
+        except (OSError, ValueError, RecursionError) as exc:
+            logger.warning("[Presence] %s 无法读取 (%s)，从安全基线恢复，不回读旧文件", _PRESENCE_STATE_FILE, type(exc).__name__)
+            online_since, pending = {}, {}
+            rewrite = True
+
+        now = time.time()
+        self._presence_known_online = {}
+        self._presence_online_since = {
+            sid: parsed for sid, value in online_since.items()
+            if (parsed := _presence_number(value)) is not None and parsed <= now
+        }
+        self._presence_pending_offline = {
+            sid: parsed for sid, value in pending.items()
+            if (parsed := _presence_pending_item(value, now)) is not None
+        }
+        if len(online_since) != len(self._presence_online_since) or len(pending) != len(self._presence_pending_offline):
+            logger.warning("[Presence] 已忽略无效的持久化条目")
+            rewrite = True
+        # A SID cannot have both a running online clock and a pending-offline clock.
+        # Upgrade interrupted writes may contain both; prefer the self-contained pending.
+        for sid in self._presence_pending_offline.keys() & self._presence_online_since.keys():
+            self._presence_online_since.pop(sid)
+            rewrite = True
+        for sid, item in list(self._presence_pending_offline.items()):
+            if now - item["last_seen_offline_at"] > PRESENCE_PENDING_MAX_STALE_SECONDS:
+                self._presence_pending_offline.pop(sid)
+                logger.info("[Presence] 启动时放弃超龄待定 (sid=%s)", sid)
+                rewrite = True
+        if rewrite:
+            self._save_presence_state()
 
     def _save_presence_state(self):
-        """立即写入 presence 两个小文件；不经过 300 秒节流。"""
-        self._save_plain_json(
-            "presence_online_since.json",
-            getattr(self, "_presence_online_since", {}),
-        )
-        self._save_plain_json(
-            "presence_pending_offline.json",
-            getattr(self, "_presence_pending_offline", {}),
-        )
+        """Synchronously commit only Presence, never the in-memory notification queue."""
+        directory = self.data_dir
+        path = os.path.join(directory, _PRESENCE_STATE_FILE)
+        temporary = None
+        try:
+            # No await between snapshot construction and replace: event-loop writes
+            # cannot interleave or land out of order. Same-directory rename is atomic.
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory,
+                prefix=".presence_state.", suffix=".tmp", delete=False,
+            ) as stream:
+                temporary = stream.name
+                json.dump({
+                    "schema_version": _PRESENCE_SCHEMA_VERSION,
+                    "online_since": getattr(self, "_presence_online_since", {}),
+                    "pending_offline": getattr(self, "_presence_pending_offline", {}),
+                }, stream, ensure_ascii=False, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            temporary = None
+            return True
+        except (OSError, TypeError, ValueError) as exc:
+            self._data_dirty = True
+            logger.warning("[Presence] 保存 %s 失败 (%s)", _PRESENCE_STATE_FILE, type(exc).__name__)
+            return False
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
 
     def _save_persistent_data(self, force=False):
         '''分群保存各群的状态数据。
@@ -204,7 +299,7 @@ class PersistenceMixin:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     self.notify_sessions = json.load(f)
-                logger.info(f"[SteamStatusMonitor] 已加载 notify_sessions: {self.notify_sessions}")
+                logger.info("[SteamStatusMonitor] 已加载 %s 个通知目标", len(self.notify_sessions))
             except Exception as e:
                 logger.warning(f"加载 notify_sessions 失败: {e}")
                 self.notify_sessions = {}
@@ -218,7 +313,7 @@ class PersistenceMixin:
             try:
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(self.notify_sessions, f, ensure_ascii=False)
-                logger.info(f"[SteamStatusMonitor] 已保存 notify_sessions: {self.notify_sessions}")
+                logger.info("[SteamStatusMonitor] 已保存 %s 个通知目标", len(self.notify_sessions))
             except Exception as e:
                 logger.warning(f"保存 notify_sessions 失败: {e}")
 
@@ -243,7 +338,7 @@ class PersistenceMixin:
             if not is_valid_group_id(gid):
                 continue
             current = self.notify_sessions.get(gid)
-            if is_sendable_group_session(current):
+            if is_sendable_group_session(current, group_id=gid):
                 continue
             self.notify_sessions[gid] = build_group_notify_session(self._platform_id, gid)
             filled += 1
@@ -256,7 +351,7 @@ class PersistenceMixin:
         cleaned = {}
         dropped = []
         for gid, session in sessions.items():
-            if is_valid_group_id(gid) and is_sendable_group_session(session):
+            if is_valid_group_id(gid) and is_sendable_group_session(session, group_id=gid):
                 cleaned[str(gid)] = session
             else:
                 dropped.append(gid)

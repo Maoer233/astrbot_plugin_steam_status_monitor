@@ -1,9 +1,18 @@
+from io import BytesIO
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PIL import Image
+
 from src.presentation.renderers.game_start import get_avatar_path, get_horizontal_cover_path
+
+
+def _jpeg_bytes():
+    with BytesIO() as buf, Image.new("RGB", (12, 8), (80, 120, 160)) as image:
+        image.save(buf, "JPEG")
+        return buf.getvalue()
 
 
 class _FakeResponse:
@@ -34,7 +43,7 @@ class _FakeClient:
         self.urls.append(url)
         if "appdetails" in url:
             return _FakeResponse(payload={"10": {"data": {"header_image": "https://cdn.example/header.jpg"}}})
-        return _FakeResponse(content=b"ok")
+        return _FakeResponse(content=_jpeg_bytes())
 
 
 class AvatarDownloadTests(unittest.IsolatedAsyncioTestCase):
@@ -46,7 +55,7 @@ class AvatarDownloadTests(unittest.IsolatedAsyncioTestCase):
             with patch("src.presentation.renderers.game_start.httpx.AsyncClient", _FakeClient):
                 path = await get_avatar_path(tmp, "s1", "https://cdn.example/avatar.jpg")
             self.assertTrue(Path(path).exists())
-            self.assertEqual(Path(path).read_bytes(), b"ok")
+            self.assertEqual(Path(path).read_bytes(), _jpeg_bytes())
             self.assertEqual(_FakeClient.instances[0].urls, ["https://cdn.example/avatar.jpg"])
 
     async def test_cached_avatar_skips_network(self):

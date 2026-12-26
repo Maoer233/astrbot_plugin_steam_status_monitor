@@ -1,12 +1,13 @@
 import base64
 import re
-import tempfile
 
 from ...application.services.openbox import handle_openbox
 from ...application.services.price_query import contains_chinese
 from ...presentation.renderers.game_detail import render_game_detail_image
+from ...presentation.renderers.glass_theme import resolve_plugin_style
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
+from ...shared.message_images import image_bytes_result
 from ...shared.utils.price import extract_price_query
 
 
@@ -70,14 +71,13 @@ async def game(plugin, event, appid: str):
             card.card_data,
             font_path=resolve_font_path("NotoSansHans-Regular.otf"),
             proxy=plugin.proxy,
+            style=resolve_plugin_style(getattr(plugin, "config", None)),
+            version=getattr(plugin, "_plugin_version", None),
         )
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            tmp.write(img_bytes)
-            image_path = tmp.name
-        yield event.image_result(image_path)
+        yield image_bytes_result(event, img_bytes)
     except Exception as exc:
-        logger.exception("渲染 Steam 游戏详情卡片失败: %s", exc)
-        yield event.plain_result(f"游戏详情获取成功，但卡片生成失败：{exc}")
+        logger.error("渲染 Steam 游戏详情卡片失败: %s", type(exc).__name__)
+        yield event.plain_result("游戏详情获取成功，但卡片生成失败，请稍后重试。")
 
 
 async def handle_selection(plugin, event):
@@ -164,13 +164,10 @@ async def price(plugin, event, auto_first: bool, prefix: str):
             region_prices=card.region_prices,
             current_price=card.current_price,
             history_low=card.history_low,
+            style=resolve_plugin_style(getattr(plugin, "config", None)),
+            version=getattr(plugin, "_plugin_version", None),
         )
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
-            tmp.write(img_bytes)
-            image_path = tmp.name
-        with open(image_path, "rb") as image_file:
-            image_base64 = base64.b64encode(image_file.read()).decode("ascii")
-        result = event.make_result().base64_image(image_base64)
+        result = event.make_result().base64_image(base64.b64encode(img_bytes).decode("ascii"))
         if card.store_message:
             result.message(card.store_message)
         yield result

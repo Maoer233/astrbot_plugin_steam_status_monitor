@@ -5,10 +5,11 @@ import time
 
 import httpx
 
+from ...domain.monitoring.presence import normalize_personastate
 from ...infrastructure.clients.errors import ProviderError
 from ...shared.logging import format_exception, logger
 from ...shared.network import httpx_client_kwargs
-from ...shared.utils.price import store_region_candidates
+from ...shared.utils.price import steam_store_price_fields, store_region_candidates
 
 # 成人内容/年龄墙：无 Cookie 时 appdetails 常返回 success=false。
 STEAM_STORE_COOKIES = {
@@ -170,6 +171,22 @@ def classify_steam_store_error(exc) -> ProviderError:
     return ProviderError("UPSTREAM_ERROR", "Steam 商店请求失败", retryable=True)
 
 
+def _map_player_status(player):
+    status = {
+        "name": player.get("personaname"),
+        "gameid": player.get("gameid"),
+        "lastlogoff": player.get("lastlogoff"),
+        "gameextrainfo": player.get("gameextrainfo"),
+        "avatarfull": player.get("avatarfull"),
+        "avatar": player.get("avatar"),
+    }
+    state = normalize_personastate(player.get("personastate"))
+    # Do not write a display default back to the monitoring state.
+    if state is not None:
+        status["personastate"] = state
+    return status
+
+
 class SteamClientMixin:
     def _remember_store_error(self, error: ProviderError):
         self.last_store_error = error
@@ -223,16 +240,7 @@ class SteamClientMixin:
                     if not resp_data.get('players'):
                         raise Exception("响应中无玩家数据")
                     player = data['response'].get('players')[0]
-                    # 返回更多字段，包括头像
-                    return {
-                        'name': player.get('personaname'),
-                        'gameid': player.get('gameid'),
-                        'lastlogoff': player.get('lastlogoff'),
-                        'gameextrainfo': player.get('gameextrainfo'),
-                        'personastate': player.get('personastate', 0),
-                        'avatarfull': player.get('avatarfull'),
-                        'avatar': player.get('avatar')
-                    }
+                    return _map_player_status(player)
             except Exception as e:
                 logger.warning(f"拉取 Steam 状态失败: {format_exception(e)} (SteamID: {steam_id}, 第{attempt+1}次重试)")
                 if attempt < retry - 1:
@@ -274,17 +282,11 @@ class SteamClientMixin:
                             resp_data = {}
                         players = resp_data.get('players') or []
                         for player in players:
+                            if not isinstance(player, dict):
+                                continue
                             sid = player.get('steamid')
                             if sid and sid in batch:
-                                result[sid] = {
-                                    'name': player.get('personaname'),
-                                    'gameid': player.get('gameid'),
-                                    'lastlogoff': player.get('lastlogoff'),
-                                    'gameextrainfo': player.get('gameextrainfo'),
-                                    'personastate': player.get('personastate', 0),
-                                    'avatarfull': player.get('avatarfull'),
-                                    'avatar': player.get('avatar')
-                                }
+                                result[sid] = _map_player_status(player)
                         # 成功处理本批，跳出重试
                         missing = [s for s in batch if s not in result]
                         if missing:
@@ -725,8 +727,8 @@ class SteamClientMixin:
                         return None
                     continue
                 saw_product = True
-                price_overview = data.get("price_overview") or {}
-                if not price_overview:
+                price = steam_store_price_fields(data.get("price_overview"))
+                if price["current_price"] is None:
                     no_price = ProviderError("NO_PRICE", "Steam 商店当前区域无价格")
                     errors.append({"region": cc, "code": no_price.code})
                     self._remember_store_error(no_price)
@@ -740,10 +742,7 @@ class SteamClientMixin:
                     )
                 self._clear_store_error()
                 return {
-                    "currency": price_overview.get("currency"),
-                    "current_price": price_overview.get("final", 0) / 100,
-                    "current_regular": price_overview.get("initial", 0) / 100,
-                    "cut": price_overview.get("discount_percent", 0),
+                    **price,
                     "region": cc,
                     "requested_region": preferred,
                     "is_fallback": cc != preferred,
@@ -897,25 +896,26 @@ class SteamClientMixin:
         获取游戏封面图本地路径（优先小图，失败自动尝试日文/英文区域），自动缓存到本地，定期刷新
         force_update: True 时强制重新下载覆盖本地
         '''
+        from ...shared.render_images import cache_image, decode_image
+        from ...shared.render_worker import RenderBusyError, run_render
+
         if not gameid:
             return None
         gid = str(gameid)
         cover_dir = os.path.join(self.data_dir, "covers")
         os.makedirs(cover_dir, exist_ok=True)
         cover_path = os.path.join(cover_dir, f"{gid}.jpg")
-        # 定期刷新周期（秒），如30天
         refresh_interval = 30 * 24 * 3600
-        need_refresh = force_update
-        # 判断本地缓存是否需要刷新
-        if os.path.exists(cover_path) and not force_update:
-            last_mtime = os.path.getmtime(cover_path)
-            if time.time() - last_mtime > refresh_interval:
-                need_refresh = True
-            else:
-                return cover_path
-        # 先查缓存
-        if not need_refresh and hasattr(self, "_game_cover_cache") and gid in self._game_cover_cache:
-            return self._game_cover_cache[gid]
+        try:
+            fresh = time.time() - os.path.getmtime(cover_path) <= refresh_interval
+        except OSError:
+            fresh = False
+        if fresh and not force_update and await run_render(decode_image, cover_path) is not None:
+            return cover_path
+        if not force_update and not os.path.exists(cover_path):
+            cached = getattr(self, "_game_cover_cache", {}).get(gid)
+            if cached and await run_render(decode_image, cached) is not None:
+                return cached
         # 多区域尝试
         lang_list = ["schinese", "japanese", "en"]
         try:
@@ -935,14 +935,16 @@ class SteamClientMixin:
                     small_img = header_img.replace("_header.jpg", "_capsule_184x69.jpg")
                     img_resp = await client.get(small_img)
                     if img_resp.status_code == 200:
-                        with open(cover_path, "wb") as f:
-                            f.write(img_resp.content)
-                        return cover_path
+                        cached = await run_render(cache_image, cover_path, img_resp.content, require_persisted=True)
+                        if cached is not None:
+                            return cover_path
                     else:
-                        logger.warning(f"封面图片下载失败: HTTP {img_resp.status_code} url={small_img} (gameid={gid}, lang={lang})")
+                        logger.warning(f"封面图片下载失败: HTTP {img_resp.status_code} (gameid={gid}, lang={lang})")
+        except RenderBusyError:
+            raise
         except Exception as e:
             logger.warning(f"获取/缓存游戏封面异常: {e} (gameid={gid})")
-        # 如果下载失败且本地有旧图，兜底返回旧图
-        if os.path.exists(cover_path):
+        # 只有实际仍可解码的旧图才作为回退。
+        if os.path.exists(cover_path) and await run_render(decode_image, cover_path) is not None:
             return cover_path
         return None

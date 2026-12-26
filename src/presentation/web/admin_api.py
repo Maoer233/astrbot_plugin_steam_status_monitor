@@ -16,8 +16,13 @@ from .qqofficial_settings import (
 )
 from .response_cache import AsyncTTLCache
 from ...application.services.monitor_admin import MonitorAdminService
-from ...shared.network import configure_tls, httpx_client_kwargs
-from ...shared.logging import logger
+from ...plugin.settings_update import (
+    WEB_INT_RANGES, SettingsSaveError, build_web_patch, commit_runtime_patch,
+    save_config_patch, web_settings_payload,
+)
+from ...shared.config_policy import resolve_plugin_style
+from ...shared.network import httpx_client_kwargs
+from ...shared.logging import logger, register_sensitive_values
 from ...shared.utils.notify_session import is_valid_group_id
 from .statistics import (
     MAX_PROFILE_DAYS,
@@ -41,15 +46,6 @@ except ImportError:
     render_rank_image = None
 
 PLUGIN_NAME = "steam_status_monitor_V3"
-
-# WebUI 保存时做范围校验的整数配置：key -> (最小值, 最大值)
-WEB_INT_RANGES = {
-    "owned_games_auto_compact_threshold": (1, 20),
-    "owned_games_compact_page_size": (1, 20),
-    "owned_games_compact_max_pages": (1, 10),
-    "owned_games_compact_cover_concurrency": (1, 8),
-    "owned_games_max_per_notify": (1, 20),
-}
 
 
 def _get_player_display_name(p, sid):
@@ -139,12 +135,9 @@ def safe_api(handler):
             return await handler(_PluginPageRequest())
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            logger.error(
-                f"[WebAdmin] API 异常 {handler.__name__}: {e}",
-                exc_info=True,
-            )
-            return error_response(str(e), status_code=500)
+        except Exception as exc:
+            logger.error("[WebAdmin] API 异常 %s: %s", handler.__name__, type(exc).__name__)
+            return error_response("操作失败，请查看插件日志", status_code=500)
 
     return wrapper
 
@@ -364,21 +357,25 @@ class WebAdminAPI:
             pass
 
         try:
+            rank_style = (
+                resolve_plugin_style(getattr(p, "config", None))
+                if callable(resolve_plugin_style)
+                else "glass"
+            )
             img_bytes = await render_rank_image(
                 getattr(p, "data_dir", ""),
                 rank_data, period_label,
                 font_path=font_path,
                 proxy=getattr(p, "proxy", None),
                 cover_fetcher=cover_fetcher,
+                style=rank_style,
+                version=getattr(p, "_plugin_version", None),
             )
             encoded = base64.b64encode(img_bytes).decode("ascii")
             return json_response({"data_url": f"data:image/png;base64,{encoded}"})
-        except Exception as e:
-            logger.error(f"[WebAdmin] rank_image 渲染失败: {e}", exc_info=True)
-            return json_response(
-                {"error": f"render failed: {e}"},
-                status_code=500,
-            )
+        except Exception as exc:
+            logger.error("[WebAdmin] rank_image 渲染失败: %s", type(exc).__name__)
+            return error_response("排行榜图片渲染失败", status_code=500)
 
     # ────── Gantt ──────
 
@@ -1037,107 +1034,20 @@ class WebAdminAPI:
     # ────── Settings ──────
 
     async def _api_settings_get(self, request):
-        p = self.plugin
-        config = dict(p.config)
-        for key in ("steam_api_key", "sgdb_api_key"):
-            if config.get(key):
-                config[key] = "******" + config[key][-4:] if len(config[key]) > 4 else "******"
-        config.pop("web_port", None)
-        return json_response(config)
+        return json_response(web_settings_payload(self.plugin.config))
 
     async def _api_settings_update(self, request):
-        p = self.plugin
         try:
             data = await request.json()
         except Exception:
-            return json_response({"error": "invalid JSON"}, status_code=400)
-        skip_keys = {"steam_api_key", "sgdb_api_key"}
-        # 这两类键必须先校验再落盘：原实现是「先 p.config[key] = value 再分支处理」，
-        # 校验失败时脏值已经写进配置，接口虽返 400 但配置已被污染。
-        validated = {}
-        for key, value in data.items():
-            if key == "owned_games_notify_style":
-                style = str(value or "").strip().lower()
-                if style not in ("auto", "detailed", "compact"):
-                    return error_response(
-                        "owned_games_notify_style 只能是 auto、detailed 或 compact",
-                        status_code=400,
-                    )
-                validated[key] = style
-            elif key in WEB_INT_RANGES:
-                low, high = WEB_INT_RANGES[key]
-                try:
-                    number = int(value)
-                except (TypeError, ValueError):
-                    return error_response(f"{key} 必须是整数", status_code=400)
-                if number < low or number > high:
-                    return error_response(
-                        f"{key} 取值范围为 {low}-{high}", status_code=400
-                    )
-                validated[key] = number
-        for key, value in data.items():
-            if key in validated:
-                p.config[key] = validated[key]
-                continue
-            if key in skip_keys:
-                raw = str(value)
-                if not raw.startswith("******"):
-                    p.config[key] = raw
-                continue
-            p.config[key] = value
-            if key == "fixed_poll_interval":
-                p.fixed_poll_interval = int(value) if value else 0
-            elif key == "smart_poll_intervals":
-                if isinstance(value, str):
-                    p.smart_poll_intervals = [int(x.strip()) for x in value.split(",") if x.strip()]
-                    p.config[key] = ",".join(str(x) for x in p.smart_poll_intervals)
-            elif key == "enable_game_start_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_game_end_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_network_fluctuation_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_user_online_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_user_offline_notify":
-                p.config[key] = bool(value)
-            elif key == "enable_achievement_poll":
-                p.config[key] = bool(value)
-            elif key == "enable_steam_style":
-                p.config[key] = bool(value)
-            elif key == "notify_send_image":
-                p.config[key] = bool(value)
-            elif key == "notify_send_text":
-                p.config[key] = bool(value)
-            elif key == "enable_proxy":
-                p.config[key] = bool(value)
-                p.proxy = p.config.get("proxy_url") if bool(value) and p.config.get("proxy_url") else None
-            elif key == "proxy_url":
-                p.config[key] = str(value)
-                p.proxy = str(value) if p.config.get("enable_proxy") and value else None
-            elif key in {"steam_api_base", "steam_store_base", "sgdb_api_base"}:
-                base_url = str(value or "").strip().rstrip("/")
-                if base_url and not base_url.startswith(("http://", "https://")):
-                    return error_response(f"{key} 必须以 http:// 或 https:// 开头", status_code=400)
-                p.config[key] = base_url
-                if key == "steam_api_base":
-                    p.STEAM_API_BASE = base_url or "https://api.steampowered.com"
-                elif key == "steam_store_base":
-                    p.STEAM_STORE_BASE = base_url or "https://store.steampowered.com"
-                else:
-                    p.SGDB_API_BASE = base_url or "https://www.steamgriddb.com"
-                if hasattr(p, "achievement_monitor"):
-                    p.achievement_monitor.steam_api_base = p.STEAM_API_BASE
-            elif key == "ssl_ca_file":
-                try:
-                    configure_tls(value)
-                except ValueError as exc:
-                    return error_response(str(exc), status_code=400)
-                p.SSL_CA_FILE = str(value or "")
-        if hasattr(p, "achievement_monitor"):
-            p.achievement_monitor.proxy = p.proxy
-        if hasattr(p.config, "save_config"):
-            p.config.save_config()
+            return error_response("配置内容必须是有效 JSON 对象", status_code=400)
+        try:
+            patch = build_web_patch(data)
+            commit_runtime_patch(self.plugin, patch, require_save=True)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        except SettingsSaveError as exc:
+            return error_response(str(exc), status_code=500)
         return json_response({"ok": True})
 
     # ────── QQ Official Settings ──────
@@ -1148,9 +1058,8 @@ class WebAdminAPI:
             key: config.get(key, default)
             for key, default in QQ_OFFICIAL_DEFAULTS.items()
         }
-        payload["qq_official_secret"] = mask_secret(
-            payload["qq_official_secret"]
-        )
+        payload["qq_official_secret"] = mask_secret(payload["qq_official_secret"])
+        payload["qq_official_callback_url"] = mask_secret(payload["qq_official_callback_url"])
         return payload
 
     async def _api_qq_official_settings_get(self, request):
@@ -1164,29 +1073,28 @@ class WebAdminAPI:
         if not isinstance(data, dict):
             return json_response({"error": "配置内容必须是对象"}, status_code=400)
 
+        config = self.plugin.config
         try:
-            settings = normalise_qq_official_settings(
-                data,
-                current_secret=str(
-                    self.plugin.config.get("qq_official_secret", "") or ""
-                ),
-            )
+            settings = normalise_qq_official_settings(data, current=config)
+            patch = {key: value for key, value in settings.items() if value != config.get(key, QQ_OFFICIAL_DEFAULTS[key])}
+            save_config_patch(config, patch, require_save=True)
         except ValueError as exc:
-            return json_response({"error": str(exc)}, status_code=400)
-
-        for key, value in settings.items():
-            self.plugin.config[key] = value
-        self.plugin.config.save_config()
+            return error_response(str(exc), status_code=400)
+        except SettingsSaveError as exc:
+            return error_response(str(exc), status_code=500)
+        register_sensitive_values(settings["qq_official_secret"])
         return json_response({
             "ok": True,
             "settings": self._qq_official_settings_payload(),
         })
 
     async def _api_qq_official_settings_reset(self, request):
-        for key, value in QQ_OFFICIAL_DEFAULTS.items():
-            self.plugin.config[key] = list(value) if isinstance(value, list) else value
-        self.plugin.config["qq_menu_panel_id"] = ""
-        self.plugin.config.save_config()
+        patch = {key: list(value) if isinstance(value, list) else value for key, value in QQ_OFFICIAL_DEFAULTS.items()}
+        patch["qq_menu_panel_id"] = ""
+        try:
+            save_config_patch(self.plugin.config, patch, require_save=True)
+        except SettingsSaveError as exc:
+            return error_response(str(exc), status_code=500)
         return json_response({
             "ok": True,
             "settings": self._qq_official_settings_payload(),
@@ -1341,8 +1249,8 @@ class WebAdminAPI:
                     results["steam_api"] = "ok" if r.status_code == 200 else f"http_{r.status_code}"
                     log.append(f"[Steam API] HTTP {r.status_code}")
             except Exception as e:
-                results["steam_api"] = f"error: {e}"
-                log.append(f"[Steam API] 异常: {e}")
+                results["steam_api"] = f"error: {type(e).__name__}"
+                log.append(f"[Steam API] 异常: {type(e).__name__}")
 
         # Steam Store + 横版封面
         log.append("[Steam Store] 开始测试...")
@@ -1352,56 +1260,35 @@ class WebAdminAPI:
                 results["steam_store"] = "ok" if r.status_code == 200 else f"http_{r.status_code}"
                 log.append(f"[Steam Store] HTTP {r.status_code}")
         except Exception as e:
-            results["steam_store"] = f"error: {e}"
-            log.append(f"[Steam Store] 异常: {e}")
-        log.append("[横版封面] 开始测试...")
+            results["steam_store"] = f"error: {type(e).__name__}"
+            log.append(f"[Steam Store] 异常: {type(e).__name__}")
         if hasattr(p, "get_game_cover_url"):
             try:
                 path = await p.get_game_cover_url("730")
-                if path and os.path.exists(str(path)):
-                    results["cover_horizontal"] = "ok"
-                    log.append(f"[横版封面] 成功: {path}")
-                else:
-                    results["cover_horizontal"] = "not_found"
-                    log.append(f"[横版封面] 未找到本地缓存, 尝试下载: {path}")
+                results["cover_horizontal"] = "ok" if path and os.path.exists(str(path)) else "not_found"
             except Exception as e:
-                results["cover_horizontal"] = f"error: {e}"
-                log.append(f"[横版封面] 异常: {e}")
-        else:
-            log.append("[横版封面] get_game_cover_url 方法不存在")
+                results["cover_horizontal"] = f"error: {type(e).__name__}"
 
         # SGDB API + 竖版封面
         if not sgdb_k:
             results["sgdb"] = results["sgdb_cover"] = "no_key"
             log.append("[SGDB] 未配置 API Key")
         else:
-            log.append("[SGDB API] 开始测试...")
             try:
                 async with httpx.AsyncClient(timeout=10, **httpx_client_kwargs(proxy)) as c:
                     r = await c.get(f"{p.SGDB_API_BASE}/api/v2/games/steam/385800", headers={"Authorization": f"Bearer {sgdb_k}"})
                     results["sgdb"] = "ok" if r.status_code == 200 else f"http_{r.status_code}"
-                    log.append(f"[SGDB API] HTTP {r.status_code}, url=games/steam/385800")
             except Exception as e:
-                results["sgdb"] = f"error: {e}"
-                log.append(f"[SGDB API] 异常: {e}")
-            log.append("[竖版封面] 开始测试...")
+                results["sgdb"] = f"error: {type(e).__name__}"
             try:
                 from ..renderers.game_start import get_sgdb_vertical_cover
                 sgdb_url = await get_sgdb_vertical_cover("NEKOPARA Vol. 0", sgdb_api_key=sgdb_k, appid="385800", proxy=proxy)
-                if sgdb_url:
-                    results["sgdb_cover"] = "ok"
-                    log.append(f"[竖版封面] 成功: {sgdb_url}")
-                else:
-                    results["sgdb_cover"] = "not_found"
-                    log.append("[竖版封面] SGDB 未收录或下载失败")
+                results["sgdb_cover"] = "ok" if sgdb_url else "not_found"
             except Exception as e:
-                results["sgdb_cover"] = f"error: {e}"
-                log.append(f"[竖版封面] 异常: {e}")
+                results["sgdb_cover"] = f"error: {type(e).__name__}"
 
-        # 打印日志
         for line in log:
-            logger.info(f"[WebAdmin] 测试: {line}")
-            print(f"  [测试] {line}")
+            logger.info("[WebAdmin] 测试: %s", line)
 
         return json_response(results)
 
@@ -1415,12 +1302,11 @@ class WebAdminAPI:
                 if path and os.path.exists(str(path)):
                     return json_response({
                         "cover": "ok",
-                        "path": str(path),
                         "size_kb": round(os.path.getsize(str(path)) / 1024, 1),
                     })
-                return json_response({"cover": "not_found", "path": str(path)})
+                return json_response({"cover": "not_found"})
             except Exception as e:
-                return json_response({"cover": "error", "message": str(e)})
+                return json_response({"cover": "error", "message": type(e).__name__})
         return json_response({"cover": "method_not_found"})
 
     async def _api_test_steamid(self, request):
@@ -1456,4 +1342,5 @@ class WebAdminAPI:
                     return json_response({"error": "player_not_found"})
                 return json_response({"error": f"http_{r.status_code}"})
         except Exception as e:
-            return json_response({"error": str(e)})
+            logger.warning("[WebAdmin] SteamID 查询失败：%s", type(e).__name__)
+            return json_response({"error": "SteamID 查询失败"})

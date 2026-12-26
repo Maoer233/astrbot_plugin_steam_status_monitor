@@ -29,9 +29,15 @@ class _Event:
         self.texts.append(text)
         return text
 
-    def image_result(self, path):
-        self.images.append(path)
-        return path
+    def chain_result(self, chain):
+        import base64
+
+        image, = chain
+        prefix, encoded = image.file.split("://", 1)
+        assert prefix == "base64"
+        data = base64.b64decode(encoded, validate=True)
+        self.images.append(data)
+        return data
 
 
 class _MonitorStub:
@@ -97,10 +103,11 @@ class AchievementBlacklistCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([], event.texts)
         self.assertEqual(1, len(event.images))
-        self.assertTrue(os.path.exists(event.images[0]))
-        self.assertGreater(os.path.getsize(event.images[0]), 1000)
+        self.assertTrue(event.images[0].startswith(b"\x89PNG"))
+        self.assertGreater(len(event.images[0]), 1000)
 
-    async def test_list_image_contains_all_entries(self):
+    async def test_list_image_caps_rows_in_large_groups(self):
+        from io import BytesIO
         from PIL import Image
 
         entries = {str(1000 + i): {"game_name": f"G{i}", "added_at": 100 + i,
@@ -108,12 +115,13 @@ class AchievementBlacklistCommandTests(unittest.IsolatedAsyncioTestCase):
                    for i in range(86)}
         store = self._store(entries)
         plugin = self._plugin(store)
+        plugin.config = {"image_render_style": "classic"}
         event, _ = await _run(plugin, "/steam achievement_blacklist")
 
-        image = Image.open(event.images[0])
-        # 固定单栏：宽度恒定，高度覆盖全部 86 行
-        self.assertEqual(742, image.width)
-        self.assertGreater(image.height, 86 * 32)
+        with Image.open(BytesIO(event.images[0])) as image:
+            self.assertEqual(742, image.width)
+            self.assertGreater(image.height, 60 * 32)
+            self.assertLess(image.height, 86 * 32)
 
     async def test_names_backfills_missing_only(self):
         from unittest.mock import AsyncMock

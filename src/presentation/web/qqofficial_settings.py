@@ -6,6 +6,8 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+from ...shared.config_policy import SECRET_MASK, is_masked, parse_bool
+
 DEFAULT_QQ_MENU_COMMANDS = [
     {"command": "/steam help", "description": "查看 Steam 插件指令帮助"},
     {"command": "/steam list", "description": "查看本群玩家当前状态"},
@@ -26,39 +28,54 @@ QQ_OFFICIAL_DEFAULTS: dict[str, Any] = {
     "qq_menu_commands": DEFAULT_QQ_MENU_COMMANDS,
 }
 
-_SECRET_MASK = "******"
 _APPID_RE = re.compile(r"^[0-9]{5,20}$")
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 
 def mask_secret(secret: Any) -> str:
-    value = str(secret or "")
-    if not value:
-        return ""
-    return f"{_SECRET_MASK}{value[-4:]}" if len(value) > 4 else _SECRET_MASK
+    return SECRET_MASK if secret else ""
 
 
 def normalise_qq_official_settings(
     data: dict[str, Any],
     *,
     current_secret: str = "",
+    current: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """只接收面板允许修改的字段，并返回校验后的配置。"""
+    """按现有配置叠加局部更新；密钥用显式操作清空。"""
+    if set(data) - set(QQ_OFFICIAL_DEFAULTS) - {"clear_secret", "clear_callback"}:
+        raise ValueError("请求包含不支持的 QQ 配置项")
+    prior = {key: (current or {}).get(key, default) for key, default in QQ_OFFICIAL_DEFAULTS.items()}
+    prior["qq_official_secret"] = (current or {}).get("qq_official_secret", current_secret)
+    clear_secret = parse_bool(data.get("clear_secret", False))
+    clear_callback = parse_bool(data.get("clear_callback", False))
+    data = {**prior, **data}
     result = dict(QQ_OFFICIAL_DEFAULTS)
-    result["qq_official_enabled"] = bool(data.get("qq_official_enabled", False))
+    result["qq_official_enabled"] = parse_bool(data["qq_official_enabled"])
     result["qq_official_appid"] = str(data.get("qq_official_appid", "") or "").strip()
 
-    raw_secret = str(data.get("qq_official_secret", "") or "").strip()
-    result["qq_official_secret"] = (
-        current_secret if raw_secret.startswith(_SECRET_MASK) else raw_secret
-    )
-    result["qq_official_callback_url"] = str(
-        data.get("qq_official_callback_url", "") or ""
-    ).strip()
+    raw_secret = data["qq_official_secret"]
+    if not isinstance(raw_secret, str):
+        raise ValueError("机器人密钥必须是文本")
+    if clear_secret:
+        result["qq_official_secret"] = ""
+    elif is_masked(raw_secret) or not raw_secret.strip():
+        result["qq_official_secret"] = prior["qq_official_secret"]
+    else:
+        result["qq_official_secret"] = raw_secret.strip()
+    raw_callback = data["qq_official_callback_url"]
+    if not isinstance(raw_callback, str):
+        raise ValueError("回调地址必须是文本")
+    if clear_callback:
+        result["qq_official_callback_url"] = ""
+    elif is_masked(raw_callback) or not raw_callback.strip():
+        result["qq_official_callback_url"] = prior["qq_official_callback_url"]
+    else:
+        result["qq_official_callback_url"] = raw_callback.strip()
     result["qq_official_message_format"] = str(
         data.get("qq_official_message_format", "plain") or "plain"
     ).strip().lower()
-    result["qq_menu_enabled"] = bool(data.get("qq_menu_enabled", False))
+    result["qq_menu_enabled"] = parse_bool(data["qq_menu_enabled"])
     result["qq_menu_scope"] = str(
         data.get("qq_menu_scope", "group") or "group"
     ).strip().lower()
@@ -87,11 +104,11 @@ def normalise_qq_official_settings(
         if not command and not description:
             continue
         if not command.startswith("/") or len(command) > 100:
-            raise ValueError(f"菜单指令格式无效：{command or '空指令'}")
+            raise ValueError("菜单指令格式无效")
         if not description or len(description) > 100:
-            raise ValueError(f"菜单指令说明格式无效：{command}")
+            raise ValueError("菜单指令说明格式无效")
         if command in seen_commands:
-            raise ValueError(f"菜单指令不能重复：{command}")
+            raise ValueError("菜单指令不能重复")
         seen_commands.add(command)
         commands.append({"command": command, "description": description})
     if len(commands) > 20:
@@ -109,10 +126,14 @@ def normalise_qq_official_settings(
 
     callback_url = result["qq_official_callback_url"]
     if callback_url:
-        parsed = urlparse(callback_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("回调地址必须是完整的 HTTP 或 HTTPS URL")
-        if parsed.username or parsed.password:
+        try:
+            parsed = urlparse(callback_url)
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0
+                    or any(ch.isspace() or ord(ch) < 32 for ch in callback_url)):
+                raise ValueError
+        except ValueError:
+            raise ValueError("回调地址必须是完整的 HTTP 或 HTTPS URL") from None
+        if parsed.username is not None or parsed.password is not None:
             raise ValueError("回调地址不能包含用户名或密码")
 
     if result["qq_official_message_format"] not in {"plain", "markdown"}:
@@ -121,6 +142,6 @@ def normalise_qq_official_settings(
         raise ValueError("指令面板场景只支持 group 或 c2c")
     for openid in result["qq_menu_group_openids"]:
         if not _OPENID_RE.fullmatch(openid):
-            raise ValueError(f"群 OpenID 格式无效：{openid}")
+            raise ValueError("群 OpenID 格式无效")
 
     return result

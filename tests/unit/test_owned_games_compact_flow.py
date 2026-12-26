@@ -317,12 +317,10 @@ class _NotifyStub(NotificationTrackingMixin):
         self._plugin_version = "4.12.0"
         self.context = self
         self.messages = []
+        self.notify_sessions = {"111": "test:GroupMessage:111"}
 
     async def send_message(self, session, chain):
         self.messages.append((session, chain))
-
-    def _get_notify_sessions(self, group_id, sid):
-        return [f"session:{group_id}"]
 
 
 class ImageOnlyRegressionTests(unittest.IsolatedAsyncioTestCase):
@@ -370,13 +368,11 @@ class ImageOnlyRegressionTests(unittest.IsolatedAsyncioTestCase):
             "src.application.services.notification_tracking.render_owned_game",
             new=AsyncMock(return_value=b"png"),
         ) as single:
-            path = await stub._render_notification_image(noti)
+            data = await stub._render_notification_image(noti)
 
         self.assertEqual(1, batch.await_count)
         self.assertEqual(0, single.await_count)
-        self.assertIsNotNone(path)
-        import os
-        os.unlink(path)
+        self.assertEqual(b"png", data)
 
     async def test_batch_event_key_distinguishes_pages(self):
         stub = _NotifyStub(dict(self.IMAGE_ONLY))

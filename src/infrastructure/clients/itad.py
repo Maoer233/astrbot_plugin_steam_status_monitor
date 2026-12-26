@@ -9,6 +9,7 @@ import unicodedata
 import httpx
 
 from ...shared.logging import logger
+from ...shared.utils.price import RATES, normalize_price_currency, price_amount
 try:
     from ...infrastructure.clients.errors import ProviderError
 except ImportError:
@@ -578,19 +579,28 @@ class ITADClient:
         return {}
 
     @staticmethod
-    def _price_amount(price_obj) -> Optional[float]:
+    def _read_price(price_obj) -> tuple[Optional[float], str]:
         if not isinstance(price_obj, dict):
-            return None
-        try:
-            return float(price_obj.get("amount"))
-        except (TypeError, ValueError):
-            return None
+            return None, ""
+        currency = normalize_price_currency(price_obj.get("currency"))
+        amount = price_amount(price_obj.get("amount")) if currency else None
+        return amount, currency
+
+    @staticmethod
+    def _is_cheaper_offer(amount, currency, previous, previous_currency) -> bool:
+        if previous is None:
+            return True
+        if currency == previous_currency:
+            return amount < previous
+        rate, previous_rate = RATES.get(currency), RATES.get(previous_currency)
+        # 无法比较时保留已有可展示报价，不把两个原币数值直接排序。
+        return bool(rate and previous_rate and amount * rate < previous * previous_rate)
 
     @staticmethod
     def _is_steam_shop(shop) -> bool:
         if not isinstance(shop, dict):
             return False
-        if shop.get("id") == 61:
+        if str(shop.get("id")) == "61":
             return True
         return str(shop.get("name") or "").strip().lower() == "steam"
 
@@ -604,57 +614,37 @@ class ITADClient:
         cdk_amount = None
         cdk_currency = None
         cdk_cut = None
-        fallback_deal = None
         steam_low = None
+        steam_low_currency = None
         steam_low_cut = None
-        for deal in current.get("deals", []) if isinstance(current, dict) else []:
+        deals = current.get("deals") if isinstance(current, dict) else None
+        for deal in deals if isinstance(deals, list) else []:
             if not isinstance(deal, dict):
                 continue
-            price = deal.get("price") or {}
-            regular = deal.get("regular") or {}
-            amount = self._price_amount(price)
-            if amount is None:
+            amount, price_currency = self._read_price(deal.get("price"))
+            shop = deal.get("shop")
+            if not isinstance(shop, dict):
                 continue
-            shop = deal.get("shop") or {}
-            if fallback_deal is None:
-                fallback_deal = (
-                    amount,
-                    float(regular.get("amount") or amount),
-                    price.get("currency"),
-                    deal.get("cut"),
-                )
             if self._is_steam_shop(shop):
-                # 当前价/折扣只取 Steam 店铺当前在售价，避免把第三方折扣当成 Steam 折扣
-                current_price = amount
-                current_regular = float(regular.get("amount") or current_price)
-                currency = price.get("currency")
-                cut = deal.get("cut")
-                # Steam 史低用 prices/v3 的 storeLow（全时段店铺最低）。
-                # history/v2 默认只覆盖约 3 个月，近期无折扣时会把现价当成史低。
-                store_low = self._price_amount(deal.get("storeLow"))
-                if store_low is not None:
-                    steam_low = store_low
-                    regular_amount = self._price_amount(regular)
-                    if regular_amount and regular_amount > 0:
-                        steam_low_cut = int(round((1 - store_low / regular_amount) * 100))
-                    else:
-                        steam_low_cut = deal.get("cut") if store_low < amount else 0
-            elif cdk_amount is None or amount < cdk_amount:
-                cdk_amount = amount
-                cdk_shop = shop.get("name")
-                cdk_currency = price.get("currency")
-                cdk_cut = deal.get("cut")
-        if current_price is None and fallback_deal is not None:
-            current_price, current_regular, currency, cut = fallback_deal
-        history_low = None
-        history_low_currency = None
+                regular, regular_currency = self._read_price(deal.get("regular"))
+                if amount is not None and current_price is None:
+                    current_price = amount
+                    current_regular = regular if regular_currency == price_currency else None
+                    currency = price_currency
+                    cut = deal.get("cut")
+                # 只有 Steam deal 自己的 storeLow 才表示 Steam 史低。
+                low, low_currency = self._read_price(deal.get("storeLow"))
+                if low is not None and steam_low is None:
+                    steam_low, steam_low_currency = low, low_currency
+                    if regular is not None and regular > 0 and regular_currency == low_currency and low <= regular:
+                        steam_low_cut = round((1 - low / regular) * 100)
+            elif amount is not None:
+                shop_name = str(shop.get("name") or "").strip()
+                if shop_name and self._is_cheaper_offer(amount, price_currency, cdk_amount, cdk_currency):
+                    cdk_amount, cdk_currency = amount, price_currency
+                    cdk_shop, cdk_cut = shop_name, deal.get("cut")
         low_obj = current.get("historyLow") if isinstance(current, dict) else None
-        if isinstance(low_obj, dict):
-            low_all = low_obj.get("all") or {}
-            history_low = self._price_amount(low_all)
-            history_low_currency = str(low_all.get("currency") or "").upper() or None
-            if not currency:
-                currency = history_low_currency
+        history_low, history_low_currency = self._read_price(low_obj.get("all") if isinstance(low_obj, dict) else None)
         return {
             "current": current,
             "current_price": current_price,
@@ -671,7 +661,7 @@ class ITADClient:
             "lowest_currency": history_low_currency,
             "lowest_cut": None,
             "steam_low": steam_low,
-            "steam_low_currency": currency if steam_low is not None else None,
+            "steam_low_currency": steam_low_currency,
             "steam_low_cut": steam_low_cut,
             "history": [],
         }

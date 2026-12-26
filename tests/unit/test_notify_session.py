@@ -1,6 +1,7 @@
 from src.shared.utils.notify_session import (
     build_group_notify_session,
     extract_group_session_id,
+    group_notification_target,
     is_sendable_group_session,
     is_valid_group_id,
 )
@@ -46,6 +47,20 @@ def test_qq_official_openid_with_underscores_is_not_split():
     assert is_valid_group_id(openid) is True
     assert extract_group_session_id(session) == openid
     assert is_sendable_group_session(session) is True
+
+
+def test_numeric_underscore_id_depends_on_adapter_not_platform_instance_name():
+    umo = "my-instance:GroupMessage:1234_5678"
+    assert group_notification_target(umo, adapter="aiocqhttp") == ("my-instance", "5678")
+    assert group_notification_target(umo, adapter="qq_official") == ("my-instance", "1234_5678")
+    assert group_notification_target(umo, adapter="qq_official_webhook") == ("my-instance", "1234_5678")
+    assert group_notification_target(umo, group_id="1234_5678") == ("my-instance", "1234_5678")
+
+
+def test_onebot_numeric_group_with_several_session_prefixes():
+    assert group_notification_target("my-instance:GroupMessage:prefix_1_00123", adapter="aiocqhttp") == ("my-instance", "00123")
+    assert group_notification_target("my-instance:GroupMessage:prefix_1_", adapter="aiocqhttp") is None
+    assert group_notification_target("my-instance:GroupMessage:foo_openid", adapter="aiocqhttp") is None
 
 
 def test_friend_message_session_is_not_sendable():

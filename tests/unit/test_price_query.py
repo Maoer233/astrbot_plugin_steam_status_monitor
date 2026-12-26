@@ -1,10 +1,13 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, call, patch
+
+from PIL import ImageDraw, ImageFont
 
 from src.application.services.price_query import PriceQueryService
-from src.infrastructure.clients.itad import ITADGame
+from src.infrastructure.clients.itad import ITADClient, ITADGame
+from src.presentation.renderers import game_detail
 
 
 class PriceQueryServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -148,7 +151,7 @@ class PriceQueryServiceTests(unittest.IsolatedAsyncioTestCase):
         service, plugin = self._service(
             get_price_summary=AsyncMock(side_effect=[
                 {"current_price": None},
-                {"current_price": 99, "region": "HK"},
+                {"current_price": 99, "currency": "CNY", "region": "HK"},
             ]),
         )
         plugin.fetch_game_details = AsyncMock(return_value={"name": "Locked", "_store_region": "HK", "store_appid": "1"})
@@ -169,6 +172,35 @@ class PriceQueryServiceTests(unittest.IsolatedAsyncioTestCase):
             [call("itad1", "CN", timeout=4), call("itad1", "HK", timeout=4)],
             plugin.ITAD_CLIENT.get_price_summary.await_args_list,
         )
+
+    async def test_steam_fallback_preserves_independent_source_and_requested_region(self):
+        primary = {
+            "cdk_shop": "Primary Seller", "cdk_amount": 0, "cdk_currency": "USD",
+            "history_low": 3, "history_low_currency": "USD",
+        }
+        fallback = {
+            "current_price": 20, "current_regular": 40, "currency": "HKD", "cut": 50,
+            "cdk_shop": "Fallback Seller", "cdk_amount": 2, "cdk_currency": "HKD",
+            "history_low": 1, "history_low_currency": "HKD",
+        }
+        provider = AsyncMock(side_effect=lambda game_id, region, **_: {"CN": primary, "HK": fallback}[region])
+        service, plugin = self._service(get_price_summary=provider)
+        plugin.fetch_game_details.return_value = {
+            "name": "Current Steam Store Game", "_store_region": "CN",
+            "price_overview": {"currency": "CNY", "final": 3200},
+        }
+        game = ITADGame(id="itad-fallback", title="Synthetic Game", appid="1")
+        card = await service.build_card(game, include_reviews=False)
+        self.assertEqual((32, "steam_store", False), tuple(card.current_price[k] for k in ("value", "source", "is_fallback")))
+        self.assertEqual((17.15, 34.3, "CNY"), tuple(card.summary[k] for k in ("current_price", "current_regular", "currency")))
+        self.assertEqual(("Primary Seller", 0, 20.18), tuple(card.summary[k] for k in ("cdk_shop", "cdk_amount", "history_low")))
+
+        # 切到原回退区时读取该区本来的独立数据，并重建区域标志。
+        plugin.config["price_region"] = "HK"
+        hk = await service.build_card(game, include_reviews=False)
+        self.assertEqual(("HK", "HK", False), tuple(hk.current_price[k] for k in ("requested_region", "actual_region", "is_fallback")))
+        self.assertEqual(("Fallback Seller", 1.72, 0.86), tuple(hk.summary[k] for k in ("cdk_shop", "cdk_amount", "history_low")))
+        self.assertEqual(["CN", "HK"], [invocation.args[1] for invocation in provider.await_args_list])
 
     async def test_core_timeout_does_not_wait_for_enhancements(self):
         game = ITADGame(id="itad1", title="Slow", appid="1")
@@ -304,3 +336,143 @@ class PriceQueryServiceTests(unittest.IsolatedAsyncioTestCase):
             service.REGION_ATTEMPT_SECONDS,
         )
         self.assertEqual("none", card.current_price["source"])
+
+    async def _render_price_text(self, card, style):
+        text = []
+        struck = []
+        original_text = ImageDraw.ImageDraw.text
+        original_line = ImageDraw.ImageDraw.line
+
+        def record_text(draw, xy, value, *args, **kwargs):
+            if draw._image.width == game_detail.CARD_WIDTH:
+                text.append((value, xy[1]))
+            return original_text(draw, xy, value, *args, **kwargs)
+
+        def record_line(draw, xy, fill=None, *args, **kwargs):
+            if fill == game_detail.STEAM_STRIKE:
+                struck.append(xy)
+            return original_line(draw, xy, fill, *args, **kwargs)
+
+        def record_shadow(canvas, xy, value, *args, **kwargs):
+            text.append((value, xy[1]))
+            return original_shadow(canvas, xy, value, *args, **kwargs)
+
+        original_shadow = game_detail.draw_text_soft_shadow
+        # 固定字体，不依赖操作系统或字体包。捕获实际绘图语义而非 OCR 或 PNG 签名。
+        def font(*args, **kwargs):
+            return ImageFont.load_default()
+
+        with (
+            patch.object(game_detail, "_download_image", AsyncMock(return_value=None)),
+            patch.object(game_detail, "_font", font),
+            patch.object(game_detail, "load_glass_font", font),
+            patch.object(ImageDraw.ImageDraw, "text", record_text),
+            patch.object(ImageDraw.ImageDraw, "line", record_line),
+            patch.object(game_detail, "draw_text_soft_shadow", record_shadow),
+            patch.object(game_detail, "draw_alpha_line", wraps=game_detail.draw_alpha_line) as glass_strikes,
+        ):
+            await game_detail.render_game_detail_image(
+                card.card_data,
+                itad_summary=card.summary,
+                region_prices=card.region_prices,
+                current_price=card.current_price,
+                history_low=card.history_low,
+                style=style,
+            )
+            strike_count = len(struck) + glass_strikes.call_count
+        return text, strike_count
+
+    def _assert_price_row(self, text, label, amount):
+        y = next(y for value, y in text if value == label)
+        self.assertIn((amount, y), text)
+
+    async def test_dollar_prices_match_cold_and_warm_cards_in_both_styles(self):
+        raw = {
+            "current_price": 10, "current_regular": 20, "currency": "USD", "cut": 50,
+            "steam_low": 0, "steam_low_currency": "USD", "steam_low_cut": 100,
+            "cdk_shop": "Seller", "cdk_amount": 4, "cdk_currency": "USD",
+            "history_low": 3, "history_low_currency": "USD",
+        }
+        provider = AsyncMock(return_value=raw)
+        service, plugin = self._service(get_price_summary=provider)
+        game = ITADGame(id="itad-usd", title="Synthetic Game")
+
+        cold = await service.build_card(game, include_reviews=False)
+        warm = await service.build_card(game, include_reviews=False)
+        self.assertEqual(cold.current_price, warm.current_price)
+        self.assertEqual((67.25, 134.51, "CNY"), tuple(cold.current_price[k] for k in ("value", "regular", "currency")))
+        self.assertEqual(cold.summary, warm.summary)
+        self.assertEqual((10, 20, "USD"), tuple(raw[k] for k in ("current_price", "current_regular", "currency")))
+
+        for style in ("classic", "glass"):
+            with self.subTest(style=style):
+                text, strikes = await self._render_price_text(cold, style)
+                self.assertEqual((text, strikes), await self._render_price_text(warm, style))
+                self.assertEqual(1, strikes)
+                self._assert_price_row(text, "Steam 史低", "¥0")
+                self._assert_price_row(text, "第三方报价", "¥26.9")
+                self._assert_price_row(text, "全店史低", "¥20.18")
+                self.assertTrue({"Steam 现价", "¥67.25", "¥134.51", "(Seller)", "(ITAD)"} <= {value for value, _ in text})
+
+        plugin.config["price_currency"] = "USD"
+        in_dollars = await service.build_card(game, include_reviews=False)
+        self.assertEqual((10, 20, "USD"), tuple(in_dollars.current_price[k] for k in ("value", "regular", "currency")))
+        provider.assert_awaited_once()
+
+    async def test_no_steam_deal_does_not_relabel_third_party_or_all_store_prices(self):
+        client = ITADClient(api_key="test")
+        client.get_prices = AsyncMock(return_value={
+            "deals": [{
+                "shop": {"id": 2, "name": "Seller"},
+                "price": {"amount": 0, "currency": "SGD"},
+                "storeLow": {"amount": 1, "currency": "USD"},
+            }],
+            "historyLow": {"all": {"amount": 3, "currency": "CAD"}},
+        })
+        service, plugin = self._service(get_price_summary=client.get_price_summary)
+        plugin.fetch_game_details.return_value = {"name": "No Store Price", "price_overview": {"currency": "USD", "initial": 1000}}
+        card = await service.build_card(ITADGame(id="itad-no-steam", title="Synthetic Game", appid="1"), include_reviews=False)
+        self.assertEqual("none", card.current_price["source"])
+        self.assertEqual("none", card.history_low["source"])
+        self.assertEqual((0, "SGD"), (card.summary["cdk_amount"], card.summary["cdk_currency"]))
+        self.assertEqual((3, "CAD"), (card.summary["history_low"], card.summary["history_low_currency"]))
+        for style in ("classic", "glass"):
+            with self.subTest(style=style):
+                text, strikes = await self._render_price_text(card, style)
+                self._assert_price_row(text, "Steam 史低", "暂无")
+                self._assert_price_row(text, "第三方报价", "S$0")
+                self._assert_price_row(text, "全店史低", "3 CAD")
+                price_y = next(y for value, y in text if value == "Steam 现价")
+                self.assertTrue(any(value == "暂无" and 0 < y - price_y < 30 for value, y in text))
+                self.assertNotIn("$1", {value for value, _ in text})
+                self.assertEqual(0, strikes)
+
+    async def test_region_comparison_respects_currency_zero_and_discount(self):
+        service, plugin = self._service(get_price_summary=AsyncMock(return_value={}))
+        plugin.config.update(price_currency="USD", price_region="US", price_compare_regions="HK")
+        primary = {"currency": "USD", "current_price": 2, "current_regular": 15, "cut": 0}
+        quote = {"currency": "SGD", "current_price": 8, "current_regular": 9, "cut": 0}
+        plugin.fetch_region_price.side_effect = lambda appid, region, **_: primary if region == "US" else quote
+        game = ITADGame(id="steam:1", title="Two Region Prices", appid="1")
+
+        mixed = await service.build_card(game, include_reviews=False)
+        self.assertEqual(2, mixed.current_price["value"])
+        for style in ("classic", "glass"):
+            with self.subTest(style=style):
+                text, strikes = await self._render_price_text(mixed, style)
+                drawn = {value for value, _ in text}
+                self.assertTrue({"$2", "S$8"} <= drawn)
+                self.assertFalse(any("更贵" in value for value in drawn))
+                self.assertFalse({"$15", "S$9"} & drawn)
+                self.assertEqual(0, strikes)
+
+        service._cache.clear()
+        primary["current_price"] = 0
+        quote["currency"] = "USD"
+        same_currency = await service.build_card(game, include_reviews=False)
+        self.assertEqual(0, same_currency.current_price["value"])
+        for style in ("classic", "glass"):
+            with self.subTest(style=style):
+                text, strikes = await self._render_price_text(same_currency, style)
+                self.assertIn("港区更贵，多花$8", {value for value, _ in text})
+                self.assertEqual(0, strikes)
