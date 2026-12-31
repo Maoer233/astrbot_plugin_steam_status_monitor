@@ -5,9 +5,10 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 FONTS_DIR = ASSETS_DIR / "fonts"
 FONT_MANIFEST_PATH = FONTS_DIR / "manifest.json"
 IMAGES_DIR = ASSETS_DIR / "images"
-ABILITIES_PATH = ASSETS_DIR / "abilities.txt"
-# 旧版词条（含擦边内容）仅供设置中显式选择 legacy 时使用；默认使用上方全年龄词条。
-ABILITIES_LEGACY_PATH = ASSETS_DIR / "abilities_legacy.txt"
+# 发布包内唯一的词条资源：全年龄健康词条（默认来源）。
+ABILITIES_PATH = ASSETS_DIR / "abilities_all_ages.txt"
+# 旧版（≤ v5.0.1）遗留的旧词条路径：新包不再包含/不再占用，仅用于升级时检测与继承。
+OLD_ABILITIES_PATH = ASSETS_DIR / "abilities.txt"
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 PAGES_DIR = PROJECT_ROOT / "pages"
 

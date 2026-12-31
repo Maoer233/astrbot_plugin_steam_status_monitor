@@ -114,7 +114,7 @@ class ModularStructureTests(unittest.TestCase):
             "src/presentation/renderers/image_crop.py",
             "src/presentation/renderers/superpower.py",
             "src/shared/paths.py",
-            "assets/abilities.txt",
+            "assets/abilities_all_ages.txt",
             "assets/fonts/manifest.json",
             "src/shared/fonts.py",
             "src/infrastructure/fonts/pack_service.py",

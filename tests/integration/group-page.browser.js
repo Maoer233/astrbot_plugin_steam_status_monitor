@@ -1103,6 +1103,8 @@ if (require.main === module) test("eight page navigation, request ownership, dra
   assert.equal(await ev("q('#cfg-superpower_custom_words').closest('[data-setting]').hidden"),true);
   await ev("q('#cfg-superpower_wordlist').value='custom';q('#cfg-superpower_wordlist').dispatchEvent(new Event('change',{bubbles:true}))");
   assert.equal(await ev("q('#cfg-superpower_custom_words').closest('[data-setting]').hidden"),false);
+  assert.equal(await ev("!!q('#superpower-legacy-box button')"),true);
+  assert.match(await ev("q('#superpower-legacy-box').textContent"),/下载旧版词条/);
   assert.equal(await ev("document.querySelectorAll('[data-parts=smart_poll_intervals]').length"),6);
   assert.equal(await ev("document.querySelectorAll('[data-parts=notify_quiet_hours]').length"),2);
   assert.deepEqual(errors,[]);
