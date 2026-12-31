@@ -1,14 +1,13 @@
 """超能力词条选择与每日抽取。
 
-审核说明（词条内容边界）：
-- 发布包内只有 ``assets/abilities.txt``：重新编写的全年龄、健康词条列表，默认
-  ``superpower_wordlist="all_ages"`` 只读取它，不含性暗示或低俗内容。新安装和旧版升级
-  （配置缺键/值为空）都走此默认。
-- 含擦边内容的旧版词条**不在发布包/仓库中**：用户需在 WebUI 主动点击「下载旧版词条」
-  （或从旧安装遗留文件复用）后，才会保存到插件数据目录的 ``abilities_legacy.txt``；
+词条来源（内容边界）：
+- 发布包内只有 ``assets/abilities_all_ages.txt``：全新的全年龄词条集。默认
+  ``superpower_wordlist="all_ages"`` 只读取它。新安装和旧版升级（配置缺键/值为空）都走此默认。
+- 旧版词条**不在发布包/仓库中**：用户需在 WebUI 主动点击「下载旧版词条」
+  （或从旧安装遗留文件继承）后，才会保存到插件数据目录的 ``abilities_legacy.txt``；
   且只有明确选择 ``superpower_wordlist="legacy"`` 时才会读取它。文件缺失时回退全年龄词条。
 - ``superpower_wordlist="custom"`` 使用用户在 WebUI 中自行填写的 ``superpower_custom_words``；
-  自定义词条为空时回退到全年龄健康词条。
+  自定义词条为空时回退到全年龄词条。
 """
 
 import random
@@ -65,7 +64,7 @@ def normalize_custom_words(value):
 class SuperpowerPicker:
     """按 SteamID + 日期稳定抽取当日超能力。
 
-    ``abilities_path`` 是默认的全年龄健康词条（发布包内）；``legacy_path`` 是插件数据目录中
+    ``abilities_path`` 是默认的全年龄词条（发布包内）；``legacy_path`` 是插件数据目录中
     用户主动下载（或从旧安装复用）的旧版词条，不存在时回退全年龄词条。是否读取旧版只由
     ``configure(wordlist=...)`` 决定，默认 ``all_ages``。
     """
@@ -84,7 +83,7 @@ class SuperpowerPicker:
         mode = normalize_wordlist(wordlist)
         words = split_custom_words(custom_words) if mode == WORDLIST_CUSTOM else []
         if mode == WORDLIST_CUSTOM and not words:
-            # 自定义词条为空 → 回退默认的全年龄健康词条。
+            # 自定义词条为空 → 回退默认的全年龄词条。
             mode = DEFAULT_WORDLIST
         if mode != self._wordlist or words != self._custom_words:
             self.cache.clear()

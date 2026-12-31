@@ -169,9 +169,9 @@ def _runtime_value(plugin, key):
 
 
 def _apply_superpower_config(plugin, config):
-    """应用超能力词条设置（默认全年龄健康词条），并执行旧安装的过渡继承。
+    """应用超能力词条设置（默认全年龄词条），并执行旧安装的过渡继承。
 
-    缺键 / 空值 / 非法值 → ``all_ages``（assets/abilities_all_ages.txt，健康词条）。
+    缺键 / 空值 / 非法值 → ``all_ages``（assets/abilities_all_ages.txt，全年龄词条）。
     ``legacy`` 只有用户显式选择、或旧安装升级继承（见下方）才生效；``custom`` 为空回退全年龄。
     """
     _inherit_old_superpower_wordlist(plugin, config)
@@ -248,7 +248,7 @@ def apply_runtime_config(plugin, config=None):
         logger.warning("配置 image_render_style 无效，使用默认值")
         config["image_render_style"] = DEFAULT_RENDER_STYLE
     plugin._invalid_runtime_settings = set()
-    # 超能力词条：默认 all_ages（全年龄健康词条），空值/旧配置缺键同样回退该默认。
+    # 超能力词条：默认 all_ages（全年龄词条），空值/旧配置缺键同样回退该默认。
     _apply_superpower_config(plugin, config)
     # PR74：多 Key 池、SGDB Key、敏感值登记统一从配置同步。
     sync_keys(plugin)
