@@ -1,4 +1,4 @@
-"""超能力词条设置：默认全年龄健康词条、旧安装继承过渡、下载旧版、自定义与空值回退。"""
+"""超能力词条设置：默认全年龄词条、旧安装继承过渡、下载旧版、自定义与空值回退。"""
 
 import builtins
 import hashlib
@@ -36,14 +36,14 @@ def test_schema_default_is_all_ages():
     assert DEFAULT_WORDLIST == "all_ages"
 
 
-def test_default_asset_is_the_only_healthy_all_ages_list_in_package():
+def test_default_asset_is_the_only_all_ages_list_in_package():
     assert ABILITIES_PATH.name == "abilities_all_ages.txt"
     words = [line.strip() for line in ABILITIES_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert words and len(words) >= 50
-    for racy in ("胸部变成F杯", "唧唧变粗", "立即发情", "无限津液", "脑内高潮", "诱惑术"):
-        assert racy not in words, f"默认词条不应包含旧版擦边词条：{racy}"
-    assert "超音速飞行" in words
-    # 含擦边内容的旧词条与 v5.0.2 的临时文件都不得再随仓库/发布包分发。
+    assert len(words) == 81 and "超音速飞行" in words
+    # 用规范化文本的 SHA-256 锁定全年龄词条集内容（不在测试中写入旧词条原文）。
+    normalized = ("\n".join(words) + "\n").encode("utf-8")
+    assert hashlib.sha256(normalized).hexdigest() == "b8cb05fd0d0c4356c40ff19a8dce8b70e08583820811ccd063dcbffab7729c2c"
+    # 旧版词条与 v5.0.2 的临时文件都不得再随仓库/发布包分发。
     assert not Path(OLD_ABILITIES_PATH).exists()
     assert not (ROOT / "assets" / "abilities_legacy.txt").exists()
 
@@ -113,7 +113,7 @@ def test_picker_defaults_to_healthy_words(tmp_path):
     assert picker.get("sid-1", today=TODAY) in {"旧版词甲", "旧版词乙"}
     picker.configure(wordlist="custom", custom_words="自定义甲\n自定义乙")
     assert picker.get("sid-1", today=TODAY) in {"自定义甲", "自定义乙"}
-    # 自定义为空、空值、未知值均回退全年龄健康词条
+    # 自定义为空、空值、未知值均回退全年龄词条
     for mode in ("custom", "", "bogus"):
         picker.configure(wordlist=mode, custom_words="   ")
         assert picker.get("sid-1", today=TODAY) in {"健康词甲", "健康词乙"}
@@ -212,7 +212,7 @@ def test_new_install_keeps_all_ages_and_does_not_inherit(tmp_path, monkeypatch):
 
 
 def test_healthy_leftover_abilities_txt_is_not_treated_as_old(tmp_path, monkeypatch):
-    # 如果某处残留的是健康全年龄内容（不是旧版哈希），不得被误认成旧词条去继承。
+    # 如果某处残留的是全年龄内容（不是旧版哈希），不得被误认成旧词条去继承。
     old = _fake_old_install(monkeypatch, tmp_path, raw=(HEALTHY_SAMPLE).encode("utf-8"))
     data_dir = tmp_path / "plugin_data"
     data_dir.mkdir()

@@ -57,7 +57,7 @@ class SteamStatusMonitorV3(
             return
         self._ssm_running = True
         self._poll_stopping = False
-        self._plugin_version = "5.0.3"
+        self._plugin_version = "5.0.4"
         self.context = context
         # 分群管理：所有状态数据均以 group_id 为 key
         self.group_steam_ids = {}         # {group_id: [steamid, ...]}

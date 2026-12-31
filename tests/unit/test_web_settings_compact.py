@@ -175,7 +175,7 @@ class SuperpowerSettingsWebTests(unittest.IsolatedAsyncioTestCase):
             "src.plugin.runtime_config.ITADClient"
         ), patch("src.plugin.runtime_config.register_sensitive_values"):
             apply_runtime_config(plugin, plugin.config)
-        # 配置保留用户选择的 custom，但实际生效回退到全年龄健康词条。
+        # 配置保留用户选择的 custom，但实际生效回退到全年龄词条。
         self.assertEqual("custom", plugin.config["superpower_wordlist"])
         self.assertEqual("all_ages", plugin.superpower._wordlist)
 

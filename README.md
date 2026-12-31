@@ -92,8 +92,8 @@
 | `enable_steam_style` | 仅 `classic` 列表生效：`true` 使用 Steam 好友列表，`false` 使用原 V3 卡片；`glass` 列表不受此项影响 | false |
 | `enable_game_end_notify` | 游戏结束通知开关 | true |
 | `enable_game_start_notify` | 游戏开始通知的全局默认开关，不影响时长记录 | true |
-| `superpower_wordlist` | 游戏开始卡片「今天的超能力」词条来源：`all_ages`（全年龄健康词条，默认）、`legacy`（旧版含擦边词条；不随包分发，需在设置页主动点「下载旧版词条」，或旧安装升级自动继承）、`custom`（自定义）；缺键/空值回退 `all_ages` | `all_ages` |
-| `superpower_custom_words` | 自定义超能力词条，每行一条（也支持逗号/顿号分隔），最多 200 条、每条 30 字；仅在 `superpower_wordlist=custom` 时生效，留空回退全年龄健康词条 | 空 |
+| `superpower_wordlist` | 游戏开始卡片「今天的超能力」词条来源：`all_ages`（全年龄词条，默认）、`legacy`（旧版词条；不随包分发，需在设置页点击「下载旧版词条」，或旧版安装升级时自动沿用）、`custom`（自定义）；缺键/空值回退 `all_ages` | `all_ages` |
+| `superpower_custom_words` | 自定义超能力词条，每行一条（也支持逗号/顿号分隔），最多 200 条、每条 30 字；仅在 `superpower_wordlist=custom` 时生效，留空回退全年龄词条 | 空 |
 | `enable_network_fluctuation_notify` | 网络波动通知开关（纯文本） | true |
 | `enable_user_online_notify` | 用户上线通知方向开关，受轮询间隔影响 | false |
 | `enable_user_offline_notify` | 用户下线通知方向开关，附本次在线时长（已知时）；至少 180 秒防抖 | false |
@@ -284,12 +284,14 @@ python -B scripts/build_candidate.py verify --tested-manifest "<验收目录>/te
 > 如果本项目对您的生活 / 工作产生了帮助，或者您关注本项目的未来发展，请给项目 Star，这是我维护这个开源项目的动力 ❤️。
 
 ## 更新记录
+- [V5.0.4（2026/12/31）](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor/releases/tag/v5.0.4)
+  - **文案优化**：设置页「超能力词条」的选项、按钮、状态提示与确认框统一为中性、专业的表述（「全年龄词条」「旧版词条」「按需下载」）；同步清理配置提示、README/CHANGELOG 与代码注释。行为与 v5.0.3 相同。
 - [V5.0.3（2026/12/31）](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor/releases/tag/v5.0.3)
-  - **旧版擦边词条移出发布包**：包内只带全年龄健康词条 `assets/abilities_all_ages.txt`；`assets/abilities_legacy.txt` 已删除。全年龄词条改用新文件名，不再占用 `assets/abilities.txt` 路径，旧安装的旧词条文件不会被更新覆盖。
+  - **旧版词条移出发布包**：包内只带全年龄词条 `assets/abilities_all_ages.txt`；`assets/abilities_legacy.txt` 已删除。全年龄词条改用新文件名，不再占用 `assets/abilities.txt` 路径，旧安装的旧词条文件不会被更新覆盖。
   - **老用户升级过渡**：启动时检测旧安装遗留的 `assets/abilities.txt`（旧版哈希）→ 复制到插件数据目录作为本地 legacy 词条并自动继续使用旧版词条（一次性，原文件保留）；新安装默认全年龄。
   - **旧版词条改为独立 Release 手动下载**：WebUI「超能力词条」设置新增「下载旧版词条」按钮，点击并确认后才从 GitHub 独立 Release 资源（tag `wordlist-legacy-v1`）下载并做 SHA-256 校验保存到本地；不点击不联网。
 - [V5.0.2（2026/12/31）](https://github.com/Maoer233/astrbot_plugin_steam_status_monitor/releases/tag/v5.0.2)
-  - **词条内容安全**：重写 `assets/abilities.txt` 为全年龄健康词条；旧版词条移至 `assets/abilities_legacy.txt`，仅在设置中显式选择 `legacy` 时才读取，默认不会使用。
+  - **默认全年龄词条**：重写 `assets/abilities.txt` 为全年龄词条；旧版词条移至 `assets/abilities_legacy.txt`，仅在设置中显式选择 `legacy` 时才读取，默认不会使用。
   - **超能力词条设置（WebUI）**：新增 `superpower_wordlist` 下拉（全年龄 / 旧版 / 自定义，默认全年龄）与 `superpower_custom_words` 词条编辑框，修改后立即生效；自定义留空或旧配置缺键时回退全年龄词条。
   - **移除运行时自动安装**：删除 `ensure_socks_support` 中 `pip install httpx[socks]` 的自动安装分支（V3.1.10 引入）；`socksio` 仍由 `requirements.txt` 的 `httpx[socks]` 声明，缺失时只提示手动安装。
   - **清理发布包**：删除随仓库分发的 Windows 快捷方式 `covers.lnk`（含作者本机路径信息）。

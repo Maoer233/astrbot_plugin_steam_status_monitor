@@ -64,7 +64,7 @@ def test_allowlist_covers_current_runtime_sources_and_assets():
         "pages/steam-monitor/index.html", "pages/steam-monitor/style.css", "pages/steam-monitor/app.js",
     } <= set(names)
     assert {name for name in names if name.startswith("assets/fonts/")} == {"assets/fonts/manifest.json"}
-    # 旧版擦边词条与 v5.0.2 曾用过的路径不得随包分发。
+    # 旧版词条与 v5.0.2 曾用过的路径不得随包分发。
     assert not {"assets/abilities.txt", "assets/abilities_legacy.txt"} & set(names)
     assert not any(name.startswith("tests/") or name.endswith((".zip", ".lnk", ".pyc")) for name in names)
 

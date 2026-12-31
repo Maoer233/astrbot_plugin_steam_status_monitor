@@ -2,8 +2,8 @@
 
 审核说明：
 - 本模块**不携带任何词条正文**。发布包里的词条资源只有 ``assets/abilities_all_ages.txt``，
-  为全年龄健康词条（默认 ``superpower_wordlist="all_ages"`` 的唯一来源）。
-- 旧版（≤ v5.0.1）曾在 ``assets/abilities.txt`` 附带含擦边内容的旧词条。v5.0.3 发布包
+  为全年龄词条（默认 ``superpower_wordlist="all_ages"`` 的唯一来源）。
+- 旧版（≤ v5.0.1）曾在 ``assets/abilities.txt`` 附带旧版词条集。v5.0.3 发布包
   **不再包含/不再占用 ``assets/abilities.txt`` 这个路径**，所以老用户升级时旧文件不会被
   覆盖、也不会被删除。
 - 启动时若检测到旧安装留下的 ``assets/abilities.txt``（校验为旧版内容的 SHA-256），会把
