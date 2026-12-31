@@ -28,8 +28,7 @@ SOURCE_FILES = tuple("""
 LICENSE
 README.md
 _conf_schema.json
-assets/abilities.txt
-assets/abilities_legacy.txt
+assets/abilities_all_ages.txt
 assets/fonts/manifest.json
 assets/images/busy.png
 assets/images/friends_search.png
@@ -94,6 +93,7 @@ src/infrastructure/cache/price_cache.py
 src/infrastructure/clients/__init__.py
 src/infrastructure/clients/errors.py
 src/infrastructure/clients/itad.py
+src/infrastructure/clients/legacy_wordlist.py
 src/infrastructure/clients/qqofficial_panel.py
 src/infrastructure/clients/qqofficial_panel_local.py
 src/infrastructure/clients/status_keys.py

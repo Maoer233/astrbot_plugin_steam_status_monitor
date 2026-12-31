@@ -369,6 +369,7 @@ class WebAdminAPI:
         r("GET", "/settings", self._api_settings_get)
         r("GET", "/settings/mapping", self._api_settings_mapping)
         r("POST", "/settings/update", self._api_settings_update)
+        r("POST", "/superpower/legacy/download", self._api_superpower_legacy_download)
         r("GET", "/qq-official/settings", self._api_qq_official_settings_get)
         r("POST", "/qq-official/settings", self._api_qq_official_settings_update)
         r("POST", "/qq-official/settings/reset", self._api_qq_official_settings_reset)
@@ -1743,7 +1744,30 @@ class WebAdminAPI:
         style = renderer_options(self.plugin).get("style")
         if style:
             data["image_render_style"] = style
+        try:
+            picker = getattr(self.plugin, "superpower", None)
+            available = picker.legacy_available() if picker is not None else False
+        except Exception:
+            available = False
+        data["superpower_legacy_downloaded"] = bool(available)
         return json_response(data)
+
+    @_dashboard_api("下载旧版词条失败，请稍后重试。")
+    async def _api_superpower_legacy_download(self, request, *, headers):
+        """用户主动点击后才从 GitHub 独立 Release 下载旧版词条到插件数据目录。"""
+        from ...infrastructure.clients.legacy_wordlist import (
+            LegacyWordlistError, download_legacy_wordlist,
+        )
+        try:
+            count = await download_legacy_wordlist(
+                self.plugin.data_dir, proxy=getattr(self.plugin, "proxy", None),
+            )
+        except LegacyWordlistError as exc:
+            return error_response(str(exc), status_code=502, headers=headers)
+        picker = getattr(self.plugin, "superpower", None)
+        if picker is not None and hasattr(picker, "refresh"):
+            picker.refresh()
+        return json_response({"ok": True, "words": count}, headers=headers)
 
     @_report_write_failure
     async def _api_settings_update(self, request):

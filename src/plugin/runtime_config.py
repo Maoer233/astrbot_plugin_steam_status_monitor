@@ -1,4 +1,5 @@
 import json
+import os
 from urllib.parse import urlsplit
 
 from ..domain.monitoring.polling import DEFAULT_POLL_INTERVALS
@@ -168,11 +169,12 @@ def _runtime_value(plugin, key):
 
 
 def _apply_superpower_config(plugin, config):
-    """应用超能力词条设置（默认全年龄健康词条）。
+    """应用超能力词条设置（默认全年龄健康词条），并执行旧安装的过渡继承。
 
-    缺键 / 空值 / 非法值 → ``all_ages``（assets/abilities.txt，健康词条）。
-    ``legacy`` 只有用户显式选择才生效；``custom`` 来自 WebUI，为空回退全年龄。
+    缺键 / 空值 / 非法值 → ``all_ages``（assets/abilities_all_ages.txt，健康词条）。
+    ``legacy`` 只有用户显式选择、或旧安装升级继承（见下方）才生效；``custom`` 为空回退全年龄。
     """
+    _inherit_old_superpower_wordlist(plugin, config)
     from ..presentation.renderers.superpower import (
         DEFAULT_WORDLIST, normalize_custom_words, normalize_wordlist,
     )
@@ -187,6 +189,40 @@ def _apply_superpower_config(plugin, config):
     picker = getattr(plugin, "superpower", None)
     if picker is not None and hasattr(picker, "configure"):
         picker.configure(wordlist=mode, custom_words=custom)
+
+
+def _inherit_old_superpower_wordlist(plugin, config):
+    """V5.0.3 老用户升级过渡：旧安装的旧版 assets/abilities.txt → 继续使用旧版词条。
+
+    新安装的包内只有 assets/abilities_all_ages.txt，没有 assets/abilities.txt，因此保持
+    默认 all_ages。旧版用户升级时旧 abilities.txt 仍留在原处（新包不占该路径、不覆盖），
+    这里把它复制到插件数据目录作为本地 legacy 词条，并自动将词条来源设为 legacy。
+    过渡只执行一次（数据目录写标记），之后用户改回全年龄也不会被重置。
+    """
+    data_dir = getattr(plugin, "data_dir", None)
+    if not data_dir:
+        return
+    from ..infrastructure.clients.legacy_wordlist import (
+        adopt_legacy_installation, inherit_marker_path, old_installation_wordlist,
+    )
+    from ..presentation.renderers.superpower import normalize_wordlist
+    marker = inherit_marker_path(data_dir)
+    if os.path.exists(marker):
+        return
+    inherited = adopt_legacy_installation(data_dir)
+    if inherited and normalize_wordlist(config.get("superpower_wordlist")) == "all_ages":
+        # 老用户此前一直使用旧版词条（旧版默认），升级后自动沿用。
+        try:
+            save_config_patch(config, {"superpower_wordlist": "legacy"})
+        except ConfigSaveError:
+            logger.warning("旧版词条过渡设置的持久化失败，本次仍按 legacy 使用")
+        config["superpower_wordlist"] = "legacy"
+    if inherited or old_installation_wordlist() is None:
+        try:
+            with open(marker, "w", encoding="utf-8") as stream:
+                stream.write("1\n")
+        except OSError:
+            logger.warning("写入旧版词条过渡标记失败，下次启动将重试")
 
 
 def apply_runtime_config(plugin, config=None):

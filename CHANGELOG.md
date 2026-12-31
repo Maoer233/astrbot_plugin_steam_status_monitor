@@ -1,3 +1,25 @@
+# v5.0.3 版本更新说明
+
+修复审核对「旧版擦边词条随插件发布」的反馈：擦边词条彻底移出发布包，只在独立 Release 提供、仅用户主动点击才下载；旧版用户升级时自动继承原来的旧词条（过渡而非替换），新安装默认全年龄健康词条。
+
+## 🧹 旧版擦边词条移出发布包
+
+- 发布包内唯一的词条资源是 `assets/abilities_all_ages.txt`（全年龄健康词条，默认 `superpower_wordlist=all_ages` 的来源）；`assets/abilities_legacy.txt` 已从仓库与发布包移除。
+- 全年龄词条改用 `assets/abilities_all_ages.txt` 文件名，**不再占用 `assets/abilities.txt` 路径**：旧版（≤ v5.0.1）安装的旧 `assets/abilities.txt` 不会被更新覆盖或删除。
+
+## 🔁 老用户升级过渡（不是替换）
+
+- 启动时若检测到旧安装遗留的 `assets/abilities.txt`（SHA-256 匹配旧版内容），只把它**复制**到插件数据目录 `abilities_legacy.txt`（原文件保留不动），并自动把 `superpower_wordlist` 设为 `legacy` —— 老用户升级后继续使用原来的旧版词条。
+- 过渡只执行一次（数据目录写标记）；用户之后主动改回全年龄不会被重置。新安装没有旧文件 → 默认全年龄健康词条。
+
+## ⬇️ 旧版词条改为独立 Release 手动下载
+
+- 旧版词条迁移到独立 GitHub Release（tag `wordlist-legacy-v1`，资源 `abilities_legacy.txt`），不随插件 zip 发布，也不是插件运行依赖。
+- WebUI 设置页「超能力词条」分组新增「下载旧版词条（含擦边词条）」按钮：用户确认后调用 `POST /api/superpower/legacy/download`，从固定 GitHub Release URL 下载，校验固定 SHA-256 与词条格式后原子写入插件数据目录；不点击不联网、启动不自动下载。
+- 下载后选择「旧版」即可使用；未下载旧版文件时选择「旧版」会回退全年龄词条。设置页会显示旧版词条是否已下载到本地。
+
+---
+
 # v5.0.2 版本更新说明
 
 本次为小型修复版本，不改变监控数据与既有配置的兼容性。

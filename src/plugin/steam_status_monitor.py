@@ -31,7 +31,7 @@ from ..infrastructure.persistence.plugin_data import PersistenceMixin
 from ..infrastructure.fonts import FontPackService
 from ..infrastructure.clients.steam import SteamClientMixin, initialize_steam_store_client, close_steam_store_client
 from ..application.services.qq_menu_management import QQMenuManagementMixin
-from ..shared.paths import ABILITIES_LEGACY_PATH, ABILITIES_PATH
+from ..shared.paths import ABILITIES_PATH
 from .runtime_config import ConfigSaveError, apply_runtime_config, resume_groups
 
 
@@ -57,7 +57,7 @@ class SteamStatusMonitorV3(
             return
         self._ssm_running = True
         self._poll_stopping = False
-        self._plugin_version = "5.0.2"
+        self._plugin_version = "5.0.3"
         self.context = context
         # 分群管理：所有状态数据均以 group_id 为 key
         self.group_steam_ids = {}         # {group_id: [steamid, ...]}
@@ -66,14 +66,15 @@ class SteamStatusMonitorV3(
         self.group_pending_logs = {}      # {group_id: {steamid: {gameid: log_dict}}}
         self.group_recent_games = {}      # {group_id: [gameid, ...]}
         self._session_meta = {}           # {(group_id, sid): {player_name, game_name, avatar_url}}
-        # 默认使用全年龄健康词条（assets/abilities.txt）；旧版词条只有在用户设置里
-        # 显式选择 superpower_wordlist="legacy" 时才会被读取（见 SuperpowerPicker）。
-        self.superpower = SuperpowerPicker(ABILITIES_PATH, ABILITIES_LEGACY_PATH)
         self._game_name_cache = {}  # 修复: 游戏名缓存，防止 AttributeError
         from ..infrastructure.persistence.data_dir import ensure_plugin_data_dir
         from ..infrastructure.persistence.monitor_write import recover_monitor_files
         from .shell_import import prepare, import_rows
         self.data_dir = str(ensure_plugin_data_dir())
+        # 旧版词条不随 v5.0.3 包分发（包内只有 assets/abilities_all_ages.txt 全年龄词条）；
+        # 旧安装的 assets/abilities.txt 保留原处，由 apply_runtime_config 的过渡逻辑复制为本地 legacy。
+        from ..infrastructure.clients.legacy_wordlist import legacy_wordlist_path
+        self.superpower = SuperpowerPicker(ABILITIES_PATH, legacy_wordlist_path(self.data_dir))
         recover_monitor_files(self.data_dir)  # Before Shell preparation can read or merge existing files.
         self._shell_incomplete = True
         legacy = None

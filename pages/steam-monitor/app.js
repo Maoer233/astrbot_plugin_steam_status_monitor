@@ -3030,7 +3030,7 @@ const settingSections=[
   ["游戏比价", "用于查询和跨区对比。", ["price_currency", "price_region", "price_compare_regions"]],
   ["网络与接口地址", "一般保持默认，仅在自建转发或网络异常时调整。", ["enable_proxy", "proxy_url", "steam_api_base", "steam_store_base", "sgdb_api_base", "itad_api_base", "ssl_ca_file"]],
   ["图片、字体与缓存", "调整图片显示、字体获取与本地缓存。", ["enable_steam_style", "font_download_enabled", "font_pack_url", "font_download_timeout_sec", "cache_avatar_hours", "cache_avatar_frame_hours", "cache_cover_vertical_hours", "cache_cover_horizontal_hours"]],
-  ["超能力词条", "游戏开始卡片「今天的超能力」显示的词条。默认使用全年龄健康词条；旧版含擦边词条，仅在明确选择后使用。", ["superpower_wordlist", "superpower_custom_words"]],
+  ["超能力词条", "游戏开始卡片「今天的超能力」显示的词条。默认使用全年龄健康词条；旧版词条不随插件发布，需点击下方按钮主动下载后才可使用。", ["superpower_wordlist", "superpower_custom_words"]],
   ["备份与排障", "恢复与导出请到群聊管理的维护与备份。排查结束建议关闭详细日志。", ["daily_monitor_backups", "detailed_poll_log"]],
 ].map(([title,hint,keys])=>({title,hint,keys}));
 const SO=settingSections.flatMap(section=>section.keys);
@@ -3042,7 +3042,7 @@ const SELV={
   ],
   superpower_wordlist:[
     {v:"all_ages",t:"全年龄（默认，健康词条）"},
-    {v:"legacy",t:"旧版（含擦边词条）"},
+    {v:"legacy",t:"旧版（含擦边词条，需先下载）"},
     {v:"custom",t:"自定义（在下方填写）"}
   ],
   price_currency:["CNY", "JPY", "USD", "EUR", "GBP", "KRW", "RUB", "UAH", "TRY", "PLN", "BRL", "INR", "HKD", "TWD"].map(v=>({v,t:v})),
@@ -3233,6 +3233,10 @@ async function renderSettings(){
       }
       h+="</div>";
     }
+    if(keys.includes("superpower_wordlist")){
+      const got=!!data.superpower_legacy_downloaded;
+      h+=`<div class="form-group settings-span" id="superpower-legacy-box"><div class="flex gap-8" style="align-items:center;flex-wrap:wrap"><button class="btn btn-sm" type="button" onclick="downloadLegacyWordlist()">${got?"重新下载旧版词条":"下载旧版词条（含擦边词条）"}</button><span class="form-help" id="superpower-legacy-status" role="status">${got?"旧版词条已下载到本地。":"旧版词条不随插件发布，需主动点击下载到本地后才能选择「旧版」。"}</span></div><p class="form-help">旧版词条（含擦边内容）只在主动点击后从独立的 GitHub Release 资源下载，不点击不会联网获取。旧版词条未下载时，选择「旧版」会回退到全年龄健康词条。</p></div>`;
+    }
     h+="</div></div></details>";
   }
   if(SO.includes("image_render_style")&&SO.includes("enable_presence_image"))h+='<p class="form-help" id="presence-channel-summary" role="status"></p>';
@@ -3302,6 +3306,16 @@ async function renderSettings(){
       const result=await API.post("/api/settings/update",patch);
       if(!result.ok)throw new Error(result.error||result.message||"保存失败");
       toast(result.warning||"已同步插件配置，部分需重载生效");
+      await renderSettings();
+    });
+  };
+  window.downloadLegacyWordlist=async()=>{
+    if(formBusy||visit!==viewVersion)return;
+    if(!await pageConfirm("旧版词条包含擦边/低俗内容，仅在你主动选择旧版时使用。确认从 GitHub 独立 Release 下载到本地？"))return;
+    return saveForm(async()=>{
+      const result=await API.post("/api/superpower/legacy/download",{});
+      if(!result.ok)throw new Error(result.error||result.message||"下载失败");
+      toast("旧版词条已下载到本地");
       await renderSettings();
     });
   };

@@ -168,8 +168,8 @@ class SuperpowerSettingsWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("custom", plugin.config["superpower_wordlist"])
         self.assertEqual("", plugin.config["superpower_custom_words"])
         from src.presentation.renderers.superpower import SuperpowerPicker
-        from src.shared.paths import ABILITIES_LEGACY_PATH, ABILITIES_PATH
-        plugin.superpower = SuperpowerPicker(ABILITIES_PATH, ABILITIES_LEGACY_PATH)
+        from src.shared.paths import ABILITIES_PATH
+        plugin.superpower = SuperpowerPicker(ABILITIES_PATH)
         from src.plugin.runtime_config import apply_runtime_config
         with patch("src.plugin.runtime_config.configure_tls"), patch(
             "src.plugin.runtime_config.ITADClient"
@@ -178,6 +178,42 @@ class SuperpowerSettingsWebTests(unittest.IsolatedAsyncioTestCase):
         # 配置保留用户选择的 custom，但实际生效回退到全年龄健康词条。
         self.assertEqual("custom", plugin.config["superpower_wordlist"])
         self.assertEqual("all_ages", plugin.superpower._wordlist)
+
+
+class SuperpowerLegacyDownloadApiTests(unittest.IsolatedAsyncioTestCase):
+    """旧版词条下载：仅在用户主动调用接口时执行，并返回设置页状态。"""
+
+    async def test_download_endpoint_invokes_download_and_returns_count(self):
+        import tempfile
+        from unittest.mock import AsyncMock
+        from src.infrastructure.clients import legacy_wordlist
+        from src.presentation.renderers.superpower import SuperpowerPicker
+        from src.shared.paths import ABILITIES_PATH
+        with tempfile.TemporaryDirectory() as td:
+            plugin = SimpleNamespace(data_dir=td, config=FakeConfig(), proxy=None)
+            plugin.superpower = SuperpowerPicker(ABILITIES_PATH, legacy_wordlist.legacy_wordlist_path(td))
+            api = WebAdminAPI.__new__(WebAdminAPI)
+            api.plugin = plugin
+            with patch.object(legacy_wordlist, "download_legacy_wordlist", new=AsyncMock(return_value=71)) as mocked:
+                response = await api._api_superpower_legacy_download(SimpleNamespace(username="admin"))
+            status, payload = _decode(response)
+            self.assertEqual(200, status)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(71, payload["words"])
+            mocked.assert_awaited_once()
+
+    async def test_settings_get_reports_legacy_downloaded_flag(self):
+        import tempfile
+        from src.presentation.renderers.superpower import SuperpowerPicker
+        from src.shared.paths import ABILITIES_PATH
+        with tempfile.TemporaryDirectory() as td:
+            api, plugin = _make_api()
+            plugin.data_dir = td
+            plugin.superpower = SuperpowerPicker(ABILITIES_PATH)
+            response = await api._api_settings_get(None)
+            status, payload = _decode(response)
+            self.assertEqual(200, status)
+            self.assertIs(False, payload["superpower_legacy_downloaded"])
 
 
 class SettingsFrontendWiringTests(unittest.TestCase):

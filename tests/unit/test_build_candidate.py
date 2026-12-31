@@ -58,12 +58,14 @@ def test_allowlist_covers_current_runtime_sources_and_assets():
     }, "Review the allowlist explicitly whenever production modules are added or removed"
     assert {
         "main.py", "metadata.yaml", "_conf_schema.json", "config.json", "requirements.txt",
-        "README.md", "LICENSE", "logo.png", "assets/abilities.txt", "assets/fonts/manifest.json",
+        "README.md", "LICENSE", "logo.png", "assets/abilities_all_ages.txt", "assets/fonts/manifest.json",
         "assets/images/unknown_avatar.jpg", "assets/images/missingcover.jpg",
         ".astrbot-plugin/i18n/en-US.json", ".astrbot-plugin/i18n/zh-CN.json",
         "pages/steam-monitor/index.html", "pages/steam-monitor/style.css", "pages/steam-monitor/app.js",
     } <= set(names)
     assert {name for name in names if name.startswith("assets/fonts/")} == {"assets/fonts/manifest.json"}
+    # 旧版擦边词条与 v5.0.2 曾用过的路径不得随包分发。
+    assert not {"assets/abilities.txt", "assets/abilities_legacy.txt"} & set(names)
     assert not any(name.startswith("tests/") or name.endswith((".zip", ".lnk", ".pyc")) for name in names)
 
 
