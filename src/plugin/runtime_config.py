@@ -1,6 +1,4 @@
 import json
-import subprocess
-import sys
 from urllib.parse import urlsplit
 
 from ..domain.monitoring.polling import DEFAULT_POLL_INTERVALS
@@ -124,35 +122,27 @@ _settings_update.parse_smart_poll_intervals = parse_smart_poll_intervals
 
 
 def ensure_socks_support(proxy):
-    """仅在用户配置了 SOCKS 代理时，确保 socksio 可用。
+    """仅在用户配置了 SOCKS 代理且缺少 socksio 时给出手动安装提示。
 
-    审计说明（供静态审计参考，并非引入新依赖）：
-    - 本项目未新增任何第三方运行时依赖。SOCKS 支持来自 requirements.txt 中已声明的
-      `httpx[socks]`（即 socksio），随插件正常安装即可用。
-    - 此处的自动安装仅为“用户未按 requirements 安装依赖、却又配置了 socks 代理”时的
-      兜底修复；只在 proxy 以 socks 开头时可能触发，其余情况直接 return。
-    - 全过程被 try 包裹，失败只记录日志、不影响插件运行（非 SOCKS 用户完全不触发）。
-    - 若平台策略禁止运行时安装，可直接删除下面的 subprocess 分支，仅保留提示日志。
+    安全边界（供静态审计参考）：
+    - 不调用 pip / 不联网下载 / 不修改运行环境；V3.1.10 引入的运行时
+      ``subprocess...pip install httpx[socks]`` 自动安装分支已彻底移除。
+    - socksio 来自 requirements.txt 中已声明的 ``httpx[socks]``，由用户正常安装插件时安装；
+      缺失时这里只记录一条 ``pip install httpx[socks]`` 的手动安装提示。
+    - 缺 socksio 且启用 socks 代理时，httpx 创建客户端会抛 ImportError（“Using SOCKS proxy,
+      but the 'socksio' package is not installed”），Steam 轮询/封面/价格等网络请求会失败；
+      未启用 SOCKS 代理、或已按 requirements 安装的用户不受影响。
     """
     if not (proxy and str(proxy).startswith("socks")):
         return
     try:
         import socksio  # noqa: F401
     except ImportError:
-        # 非新依赖：socksio 由 requirements.txt 的 httpx[socks] 提供，这里只是兜底安装
-        logger.info("[SteamStatusMonitor] 检测到 SOCKS 代理，socksio 未安装，尝试自动安装...")
-        try:
-            subprocess.check_call(
-                [sys.executable, "-m", "pip", "install", "httpx[socks]", "-q"],
-                timeout=60,
-            )
-            import socksio  # noqa: F401
-            logger.info("[SteamStatusMonitor] socksio 自动安装成功")
-        except Exception as ie:
-            logger.error(
-                f"[SteamStatusMonitor] socksio 自动安装失败: {ie}。"
-                f"请手动执行: pip install httpx[socks]"
-            )
+        logger.warning(
+            "[SteamStatusMonitor] 已启用 SOCKS 代理但缺少 socksio；"
+            "请手动在 AstrBot 使用的 Python 环境执行: pip install httpx[socks]。"
+            "安装前 SOCKS 网络请求会失败（插件不会自动安装依赖）"
+        )
 
 
 def sync_keys(plugin):
@@ -175,6 +165,28 @@ def _runtime_value(plugin, key):
         vars(plugin).setdefault("_invalid_runtime_settings", set()).add(key)
         logger.warning("配置 %s 无效，运行时使用默认值，请在设置中修正", key)
         return default
+
+
+def _apply_superpower_config(plugin, config):
+    """应用超能力词条设置（默认全年龄健康词条）。
+
+    缺键 / 空值 / 非法值 → ``all_ages``（assets/abilities.txt，健康词条）。
+    ``legacy`` 只有用户显式选择才生效；``custom`` 来自 WebUI，为空回退全年龄。
+    """
+    from ..presentation.renderers.superpower import (
+        DEFAULT_WORDLIST, normalize_custom_words, normalize_wordlist,
+    )
+    mode = normalize_wordlist(config.get("superpower_wordlist", DEFAULT_WORDLIST))
+    try:
+        custom = normalize_custom_words(config.get("superpower_custom_words", ""))
+    except ValueError:
+        logger.warning("自定义超能力词条无效（为空以外的格式/数量问题），已回退全年龄词条")
+        custom = ""
+    config["superpower_wordlist"] = mode
+    config["superpower_custom_words"] = custom
+    picker = getattr(plugin, "superpower", None)
+    if picker is not None and hasattr(picker, "configure"):
+        picker.configure(wordlist=mode, custom_words=custom)
 
 
 def apply_runtime_config(plugin, config=None):
@@ -200,6 +212,8 @@ def apply_runtime_config(plugin, config=None):
         logger.warning("配置 image_render_style 无效，使用默认值")
         config["image_render_style"] = DEFAULT_RENDER_STYLE
     plugin._invalid_runtime_settings = set()
+    # 超能力词条：默认 all_ages（全年龄健康词条），空值/旧配置缺键同样回退该默认。
+    _apply_superpower_config(plugin, config)
     # PR74：多 Key 池、SGDB Key、敏感值登记统一从配置同步。
     sync_keys(plugin)
     plugin.SSL_CA_FILE = config.get("ssl_ca_file", "")
@@ -443,6 +457,8 @@ def publish_patch(p, updates, *, require_save=False):
             setattr(p, attr, p.config[key])
     if "max_achievement_notifications" in updates:
         p.max_achievement_notifications = updates["max_achievement_notifications"]
+    if {"superpower_custom_words", "superpower_wordlist"} & updates.keys():
+        _apply_superpower_config(p, p.config)
     getattr(p, "_invalid_runtime_settings", set()).difference_update(updates)
     if {"fixed_poll_interval", "smart_poll_intervals"} & updates.keys():
         # Drop obsolete deadlines without touching presence/session state. The

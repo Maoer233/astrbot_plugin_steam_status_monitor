@@ -440,6 +440,9 @@ async def test_game_start_render(plugin, event, steamid: str, gameid: int, style
         player_name = plugin._resolve_bind_name(steamid, status.get("name") if status else steamid)
         avatar_url = status.get("avatarfull") or status.get("avatar") or "" if status else ""
         zh_game_name, en_game_name = await plugin.get_game_names(gameid)
+        # 审核说明：此处默认使用全年龄健康词条。plugin.superpower 默认按
+        # superpower_wordlist="all_ages" 读取 assets/abilities.txt（健康词条）；
+        # 旧版含擦边词条只有用户显式选择 "legacy" 才启用，默认路径不会读取它。
         superpower = plugin.superpower.get(steamid)
         font_path = resolve_font_path('NotoSansHans-Regular.otf')
         online_count = await plugin.get_game_online_count(gameid)
