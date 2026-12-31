@@ -29,6 +29,7 @@ LICENSE
 README.md
 _conf_schema.json
 assets/abilities.txt
+assets/abilities_legacy.txt
 assets/fonts/manifest.json
 assets/images/busy.png
 assets/images/friends_search.png

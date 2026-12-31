@@ -11,6 +11,7 @@ from ..shared.config_policy import (
 )
 from ..shared.logging import logger, register_sensitive_values
 from ..shared.network import apply_tls, prepare_tls
+from ..presentation.renderers.superpower import normalize_custom_words
 
 _BASE_URLS = {
     "steam_api_base": ("STEAM_API_BASE", "https://api.steampowered.com"),
@@ -23,6 +24,7 @@ WRITE_ONLY = {"steam_api_key", "sgdb_api_key", "proxy_url", "ssl_ca_file", *_BAS
 _ENUMS = {
     "owned_games_notify_style": ("auto", "detailed", "compact"),
     "game_filter_mode": ("全部游戏", "白名单", "黑名单"),
+    "superpower_wordlist": ("all_ages", "legacy", "custom"),
 }
 WEB_INT_RANGES = {
     "owned_games_auto_compact_threshold": (1, 20),
@@ -53,6 +55,8 @@ _WEB_BOOL = (
 )
 _WEB_DEFAULTS = {
     "image_render_style": "classic",
+    "superpower_wordlist": "all_ages",
+    "superpower_custom_words": "",
     "smart_poll_intervals": "1,3,5,10,20,30",
     "fixed_poll_interval": 0,
     "retry_times": 3,
@@ -123,6 +127,9 @@ def parse_setting(key, value, old=None):
         return parse_bool(value)
     if key == "image_render_style":
         return parse_render_style(value)
+    if key == "superpower_custom_words":
+        # WebUI 自定义词条：仅文本；逐条去空白、去重并做数量/长度校验。
+        return normalize_custom_words(value)
     if key in _ENUMS:
         text = value.strip().lower() if isinstance(value, str) else ""
         if text not in _ENUMS[key]:

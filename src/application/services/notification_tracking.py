@@ -300,6 +300,8 @@ class NotificationTrackingMixin:
         zh_game_name, en_game_name = await self.get_game_names(noti["gameid"], noti["game"])
         if noti["type"] == "start":
             status = noti.get("status") or {}
+            # 审核说明：默认使用全年龄健康词条（superpower_wordlist 默认 "all_ages"，
+            # 来自 assets/abilities.txt）；旧版含擦边词条仅在用户显式选择 legacy 时启用。
             return await render_game_start(
                 self.data_dir, noti["sid"], noti["name"], status.get("avatarfull") or status.get("avatar"),
                 noti["gameid"], zh_game_name, api_key=self.API_KEY, superpower=self.superpower.get(noti["sid"]),

@@ -56,6 +56,7 @@ READABLE = frozenset("""
     owned_games_ignore_appids owned_games_grace_days owned_games_notify_style
     owned_games_auto_compact_threshold owned_games_compact_page_size owned_games_compact_max_pages
     owned_games_compact_cover_concurrency
+    superpower_wordlist superpower_custom_words
 """.split())
 
 

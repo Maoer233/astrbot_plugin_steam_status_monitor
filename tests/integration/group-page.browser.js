@@ -1098,7 +1098,11 @@ if (require.main === module) test("eight page navigation, request ownership, dra
   assert.equal(await ev("!!q('#page-dialog.show')"),true);
   await ev("resolvePageDialog(true);leave");
   assert.equal(await ev("fixture.posts.length"),0);
-  assert.equal(await ev("new Set(SO).size"),53);
+  assert.equal(await ev("new Set(SO).size"),55);
+  assert.equal(await ev("q('#cfg-superpower_wordlist').value"),"all_ages");
+  assert.equal(await ev("q('#cfg-superpower_custom_words').closest('[data-setting]').hidden"),true);
+  await ev("q('#cfg-superpower_wordlist').value='custom';q('#cfg-superpower_wordlist').dispatchEvent(new Event('change',{bubbles:true}))");
+  assert.equal(await ev("q('#cfg-superpower_custom_words').closest('[data-setting]').hidden"),false);
   assert.equal(await ev("document.querySelectorAll('[data-parts=smart_poll_intervals]').length"),6);
   assert.equal(await ev("document.querySelectorAll('[data-parts=notify_quiet_hours]').length"),2);
   assert.deepEqual(errors,[]);

@@ -3003,6 +3003,8 @@ function safeImageUrl(value){
 
 const SL={
   image_render_style:"全局图片渲染主题",
+  superpower_wordlist:"超能力词条来源",
+  superpower_custom_words:"自定义超能力词条",
   enable_presence_image:"上下线通知发送图片",
   itad_api_key:"IsThereAnyDeal API Key",
   itad_api_base:"ITAD API 地址",
@@ -3028,6 +3030,7 @@ const settingSections=[
   ["游戏比价", "用于查询和跨区对比。", ["price_currency", "price_region", "price_compare_regions"]],
   ["网络与接口地址", "一般保持默认，仅在自建转发或网络异常时调整。", ["enable_proxy", "proxy_url", "steam_api_base", "steam_store_base", "sgdb_api_base", "itad_api_base", "ssl_ca_file"]],
   ["图片、字体与缓存", "调整图片显示、字体获取与本地缓存。", ["enable_steam_style", "font_download_enabled", "font_pack_url", "font_download_timeout_sec", "cache_avatar_hours", "cache_avatar_frame_hours", "cache_cover_vertical_hours", "cache_cover_horizontal_hours"]],
+  ["超能力词条", "游戏开始卡片「今天的超能力」显示的词条。默认使用全年龄健康词条；旧版含擦边词条，仅在明确选择后使用。", ["superpower_wordlist", "superpower_custom_words"]],
   ["备份与排障", "恢复与导出请到群聊管理的维护与备份。排查结束建议关闭详细日志。", ["daily_monitor_backups", "detailed_poll_log"]],
 ].map(([title,hint,keys])=>({title,hint,keys}));
 const SO=settingSections.flatMap(section=>section.keys);
@@ -3036,6 +3039,11 @@ const SELV={
   image_render_style:[
     {v:"classic",t:"经典原版（默认）"},
     {v:"glass",t:"毛玻璃极光"}
+  ],
+  superpower_wordlist:[
+    {v:"all_ages",t:"全年龄（默认，健康词条）"},
+    {v:"legacy",t:"旧版（含擦边词条）"},
+    {v:"custom",t:"自定义（在下方填写）"}
   ],
   price_currency:["CNY", "JPY", "USD", "EUR", "GBP", "KRW", "RUB", "UAH", "TRY", "PLN", "BRL", "INR", "HKD", "TWD"].map(v=>({v,t:v})),
   price_region:["CN", "US", "JP", "KR", "RU", "UA", "TR", "HK", "TW"].map(v=>({v,t:v})),
@@ -3126,6 +3134,7 @@ function bindSettingFields(){
     if(key==="proxy_url")return field("enable_proxy").checked;
     if(key==="enable_failure_blacklist")return field("enable_achievement_poll").checked;
     if(key==="enable_steam_style"&&SO.includes("image_render_style"))return field("image_render_style").value==="classic";
+    if(key==="superpower_custom_words")return field("superpower_wordlist").value==="custom";
     if(key.startsWith("font_")&&key!=="font_download_enabled")return field("font_download_enabled").checked;
     if(key.startsWith("owned_games_"))return field("enable_owned_games_notify").checked;
     return true;
@@ -3156,7 +3165,7 @@ function bindSettingFields(){
     el.addEventListener("change",update);
   }
   search.oninput=update;
-  watchForm(".setting-section input,.setting-section select");
+  watchForm(".setting-section input,.setting-section select,.setting-section textarea");
   update();
 }
 function intervalEditor(key,value,labels,min,max){
@@ -3194,7 +3203,7 @@ async function renderSettings(){
       if(slots)l="添加 Steam Key（多个用逗号分隔，不替换现有 Key）";
       const parts=k==="smart_poll_intervals"?intervalEditor(k,data[k],["游戏中","12 分钟内","3 小时内","24 小时内","48 小时内","更早"],1,999999):
         k==="notify_quiet_hours"?intervalEditor(k,data[k],["开始时","结束时"],0,23):"";
-      h+=`<div data-setting="${k}" class="${steam||parts?"settings-span":""}">`;
+      h+=`<div data-setting="${k}" class="${steam||parts||k==="superpower_custom_words"?"settings-span":""}">`;
       if(slots)for(const row of report.keys){
         const n=Number(row.number);
         h+=`<div class="key-edit"><label>Key #${n} · ${escapeHtml(keyHealth[row.health]||"未检测")}
@@ -3215,6 +3224,8 @@ async function renderSettings(){
           const exists=configured.has(k)||!!data[k];
           h+=`<input id="cfg-${k}" class="form-input" autocomplete="new-password" type="password" placeholder="${exists?"已配置，留空保留":"未配置"}" ${steam&&!slots?"disabled":""}>${clearField(k,!steam&&exists)}`;
           if(steam&&!slots)h+='<p class="form-help">密钥状态读取失败，请重新读取配置后再编辑密钥。</p>';
+        }else if(k==="superpower_custom_words"){
+          h+=`<textarea id="cfg-${k}" class="form-input" rows="5" spellcheck="false" placeholder="每行一条，例如：\n超音速飞行\n会说所有动物语言">${escapeHtml(data[k]??"")}</textarea><p class="form-help">每行一条（也支持逗号/顿号分隔），最多 200 条、每条 30 字；仅在词条来源选择「自定义」时生效，留空回退全年龄健康词条。修改后立即生效。</p>`;
         }else{
           h+=`<input id="cfg-${k}" class="form-input" type="${IK.includes(k)?"number":"text"}" value="${escapeAttr(data[k]??"")}">`;
         }

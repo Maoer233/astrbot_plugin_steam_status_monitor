@@ -136,6 +136,50 @@ class SettingsUpdateValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("glass", json.dumps(body, ensure_ascii=False))
 
 
+class SuperpowerSettingsWebTests(unittest.IsolatedAsyncioTestCase):
+    """超能力词条设置：WebUI 保存链路校验、规范化与默认回退。"""
+
+    async def _call(self, payload):
+        api, plugin = _make_api()
+        response = await api._api_settings_update(FakeRequest(payload))
+        return _decode(response), plugin
+
+    async def test_wordlist_and_custom_words_are_saved_normalized(self):
+        (status, _body), plugin = await self._call({
+            "superpower_wordlist": " CUSTOM ",
+            "superpower_custom_words": " 会飞 \n 读心 \n 会飞 ",
+        })
+        self.assertEqual(200, status)
+        self.assertEqual("custom", plugin.config["superpower_wordlist"])
+        self.assertEqual("会飞\n读心", plugin.config["superpower_custom_words"])
+        self.assertEqual(1, plugin.config.saved)
+
+    async def test_wordlist_rejects_unknown_and_custom_rejects_too_long(self):
+        (status, _body), plugin = await self._call({"superpower_wordlist": "bogus"})
+        self.assertEqual(400, status)
+        self.assertNotIn("superpower_wordlist", plugin.config)
+        (status, _body), plugin = await self._call({"superpower_custom_words": "x" * 31})
+        self.assertEqual(400, status)
+        self.assertNotIn("superpower_custom_words", plugin.config)
+
+    async def test_empty_values_fall_back_to_all_ages(self):
+        (status, _body), plugin = await self._call({"superpower_wordlist": "custom", "superpower_custom_words": ""})
+        self.assertEqual(200, status)
+        self.assertEqual("custom", plugin.config["superpower_wordlist"])
+        self.assertEqual("", plugin.config["superpower_custom_words"])
+        from src.presentation.renderers.superpower import SuperpowerPicker
+        from src.shared.paths import ABILITIES_LEGACY_PATH, ABILITIES_PATH
+        plugin.superpower = SuperpowerPicker(ABILITIES_PATH, ABILITIES_LEGACY_PATH)
+        from src.plugin.runtime_config import apply_runtime_config
+        with patch("src.plugin.runtime_config.configure_tls"), patch(
+            "src.plugin.runtime_config.ITADClient"
+        ), patch("src.plugin.runtime_config.register_sensitive_values"):
+            apply_runtime_config(plugin, plugin.config)
+        # 配置保留用户选择的 custom，但实际生效回退到全年龄健康词条。
+        self.assertEqual("custom", plugin.config["superpower_wordlist"])
+        self.assertEqual("all_ages", plugin.superpower._wordlist)
+
+
 class SettingsFrontendWiringTests(unittest.TestCase):
     """前端字段清单与服务端能力必须对齐，防止界面漏字段或提交被静默丢弃。"""
 
@@ -190,6 +234,17 @@ class SettingsFrontendWiringTests(unittest.TestCase):
         self.assertIn("for(const key of SO)", submit)
         self.assertNotIn("if(SELV[key])continue", submit)
         self.assertIn("patch[key]=value", submit)
+
+    def test_superpower_wordlist_is_exposed_and_localized(self):
+        self.assertIn('"superpower_wordlist"', self.js)
+        self.assertIn('"superpower_custom_words"', self.js)
+        section = self.js[self.js.index("superpower_wordlist:["):]
+        section = section[:section.index("]") + 1]
+        for value in ("all_ages", "legacy", "custom"):
+            self.assertIn(f'v:"{value}"', section)
+        for label in ("全年龄", "旧版", "自定义"):
+            self.assertIn(label, section)
+        self.assertIn('id="cfg-${k}" class="form-input" rows="5"', self.js)
 
     def test_glass_theme_keys_are_exposed_and_localized(self):
         self.assertIn('"image_render_style"', self.js)
