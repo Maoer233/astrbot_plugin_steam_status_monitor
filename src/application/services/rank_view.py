@@ -8,6 +8,7 @@ from ...domain.ranking.push_scopes import build_rank_push_scopes
 from ...presentation.renderers.game_start import get_avatar_frame_path, get_avatar_frame_url
 from ...presentation.renderers.glass_theme import resolve_plugin_style
 from ...presentation.renderers.rank import render_rank_image
+from ...shared.config_policy import config_bool
 from ...shared.fonts import resolve_font_path
 from ...shared.logging import logger
 from ...shared.utils.notify_session import (
@@ -204,11 +205,14 @@ class RankViewService:
         raw = (param or "").strip()
         action = raw.split()[0].lower() if raw else ""
         groups = list(getattr(plugin, "rank_push_groups", []) or [])
+        paused = not config_bool(getattr(plugin, "config", None), "rank_push_enabled")
+        pause_hint = "自动推送已暂停，请在插件设置「每日排行榜」中开启。"
         if action == "list":
             if groups:
                 mode = "全局" if getattr(plugin, "rank_push_all", False) else "分群"
                 return RankPushConfigResult(
                     f"当前排行榜推送模式：{mode}排行，推送群：{', '.join(groups)}"
+                    + ("\n" + pause_hint if paused else "")
                 )
             return RankPushConfigResult(
                 "当前未开启任何排行榜推送。使用 /steam rank_on 或 /steam rank_on all 开启。"
@@ -231,6 +235,8 @@ class RankViewService:
             update_rank_push(plugin, add=[group_id], global_scope=action == "all")
         except OSError as exc:
             return RankPushConfigResult(str(exc))
+        if paused:
+            return RankPushConfigResult("已保存排行榜订阅。" + pause_hint)
         if plugin.rank_push_all:
             return RankPushConfigResult("已开启每日排行榜自动推送（全局排行）")
         return RankPushConfigResult("已开启本群每日排行榜自动推送。")

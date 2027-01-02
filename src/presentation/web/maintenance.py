@@ -16,7 +16,7 @@ from .group_names import group_directory, promotion_membership
 # Explicit allow-list: no credentials, URLs, file names, user mappings or access controls.
 PORTABLE = frozenset("""
     retry_times max_group_size fixed_poll_interval detailed_poll_log smart_poll_intervals
-    rank_push_hour rank_push_minute enable_failure_blacklist notify_quiet_hours
+    rank_push_enabled rank_push_hour rank_push_minute enable_failure_blacklist notify_quiet_hours
     enable_game_start_notify enable_game_end_notify enable_owned_games_notify
     owned_games_poll_interval owned_games_notify_style daily_monitor_backups
 """.split()) & SETTINGS_SCHEMA.keys()

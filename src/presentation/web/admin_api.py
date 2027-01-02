@@ -39,7 +39,7 @@ from ...plugin.web_fields import (
     QQ_PRIVATE, WRITE_ONLY as WEB_WRITE_ONLY, renderer_options, resolve_private_fields,
     web_settings_payload as _fields_web_settings_payload,
 )
-from ...shared.config_policy import parse_bool, resolve_plugin_style
+from ...shared.config_policy import config_bool, parse_bool, resolve_plugin_style
 from ...shared.network import httpx_client_kwargs
 from ...shared.logging import logger, register_sensitive_values
 from ...application.services.rank_view import update_rank_push
@@ -163,6 +163,10 @@ class _PluginPageRequest:
         return payload
 
 
+def _settings_conflict():
+    return error_response("配置已在别处更改，请先核对并重新读取，再提交修改", status_code=409)
+
+
 def _logged_in(req):
     username = getattr(req, "username", None)
     return isinstance(username, str) and bool(username.strip())
@@ -178,7 +182,10 @@ def safe_api(handler, *, require_login=False):
             if require_login and not _logged_in(req):
                 return error_response("请先登录 AstrBot 管理后台", status_code=401,
                                       headers={"Cache-Control": "no-store"})
-            return await handler(req)
+            response = await handler(req)
+            if require_login and hasattr(response, "headers"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -296,6 +303,8 @@ def _normalise_settings_values(data, config):
 class WebAdminAPI:
     """Backend API registered into AstrBot's authenticated Dashboard."""
 
+    _revision_key = os.urandom(32)
+
     def __init__(self, plugin_instance, admin_service=None):
         self.plugin = plugin_instance
         self.admin = admin_service or MonitorAdminService(plugin_instance)
@@ -319,7 +328,7 @@ class WebAdminAPI:
         def r(method, path, handler):
             context.register_web_api(
                 f"/{PLUGIN_NAME}{path}",
-                safe_api(handler, require_login=path.startswith(("/settings", "/qq-official/"))),
+                safe_api(handler, require_login=path.startswith(("/settings", "/qq-official/", "/push/"))),
                 [method],
                 f"Steam Monitor Page: {handler.__name__}",
             )
@@ -367,6 +376,7 @@ class WebAdminAPI:
         r("POST", "/push/groups/remove", self._api_push_group_remove)
         r("POST", "/push/rank-scope", self._api_push_rank_scope)
         r("GET", "/settings", self._api_settings_get)
+        r("GET", "/settings/revision", self._api_settings_revision)
         r("GET", "/settings/mapping", self._api_settings_mapping)
         r("POST", "/settings/update", self._api_settings_update)
         r("POST", "/superpower/legacy/download", self._api_superpower_legacy_download)
@@ -1643,13 +1653,52 @@ class WebAdminAPI:
 
     # ────── Push Settings ──────
 
+    def _push_schedule(self):
+        """Native settings and Plugin Pages share the same persisted schedule."""
+        config = getattr(self.plugin, "config", None) or {}
+        result = {"rank_push_enabled": config_bool(config, "rank_push_enabled")}
+        for key in ("rank_push_hour", "rank_push_minute"):
+            default = SETTINGS_SCHEMA[key]["default"]
+            try:
+                result[key] = parse_setting(key, config.get(key, getattr(self.plugin, key, default)))
+            except ValueError:
+                result[key] = default
+        return result
+
+    def _config_revision(self, scope):
+        """Opaque snapshot of the exact source being edited, including write-only values."""
+        p = self.plugin
+        config = getattr(p, "config", {}) or {}
+        if scope == "push":
+            values = [self._push_schedule(), getattr(p, "rank_push_all", False),
+                      getattr(p, "rank_push_groups", [])]
+        elif scope == "mapping":
+            values = config.get("steam_group_mapping", [])
+        else:
+            values = {key: config.get(key) for key in SETTINGS_SCHEMA
+                      if key != "steam_group_mapping" and key.startswith("qq_") == (scope == "qqofficial")}
+        raw = json.dumps([scope, values], sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.blake2b(raw.encode(), key=self._revision_key, digest_size=16).hexdigest()
+
+    def _stale(self, data, scope):
+        # Keep pre-revision clients compatible. New forms must not silently overwrite edits.
+        return (isinstance(data, dict) and "config_revision" in data
+                and data.pop("config_revision") != self._config_revision(scope))
+
+    @_dashboard_api("读取配置版本失败，请稍后重试")
+    async def _api_settings_revision(self, request, *, headers):
+        scope = request.query.get("scope", "settings")
+        if scope not in ("settings", "push", "qqofficial", "mapping"):
+            return error_response("配置页面无效", status_code=400, headers=headers)
+        return json_response({"config_revision": self._config_revision(scope)}, headers=headers)
+
     async def _api_push_settings(self, request):
         p = self.plugin
         members = [g for g, players in MonitorGroups(p).members.items() if players]
         subscriptions = getattr(p, "rank_push_groups", [])
         return json_response({
-            "rank_push_hour": getattr(p, "rank_push_hour", 8),
-            "rank_push_minute": getattr(p, "rank_push_minute", 30),
+            "config_revision": self._config_revision("push"),
+            **self._push_schedule(),
             "rank_push_groups": getattr(p, "rank_push_groups", []),
             "rank_push_all": getattr(p, "rank_push_all", False),
             "all_groups": list(dict.fromkeys(members + subscriptions)),
@@ -1665,16 +1714,21 @@ class WebAdminAPI:
         if not isinstance(data, dict):
             return json_response({"error": "需要推送时间对象"}, status_code=400)
         try:
+            if self._stale(data, "push"):
+                return _settings_conflict()
             patch = rank_push_patch(data)
+            if "rank_push_enabled" in data:
+                patch["rank_push_enabled"] = parse_bool(data["rank_push_enabled"])
             if not patch or patch.keys() != data.keys():
-                raise ValueError("仅支持设置排行榜推送小时和分钟")
+                raise ValueError("仅支持设置排行榜自动推送开关、小时和分钟")
             save_settings_patch(p, patch, require_save=True)
         except ValueError as exc:
             return json_response({"error": str(exc)}, status_code=400)
         except ConfigSaveError as exc:
             return json_response({"error": str(exc)}, status_code=500)
         return json_response({
-            "ok": True, "rank_push_hour": p.rank_push_hour, "rank_push_minute": p.rank_push_minute,
+            "ok": True, "config_revision": self._config_revision("push"),
+            **self._push_schedule(),
         })
 
     async def _api_push_group_add(self, request):
@@ -1686,6 +1740,8 @@ class WebAdminAPI:
     async def _update_subscriptions(self, request, enabled):
         try:
             data = await request.json()
+            if self._stale(data, "push"):
+                return _settings_conflict()
             gids = data.get("group_ids", [data.get("group_id")])
             if not isinstance(gids, list) or not gids or not all(
                     isinstance(gid, str) and is_valid_group_id(gid) for gid in gids):
@@ -1700,7 +1756,7 @@ class WebAdminAPI:
             update_rank_push(self.plugin, add=gids if enabled else (), remove=() if enabled else gids)
         except OSError as exc:
             return _monitor_error(str(exc), status_code=500)
-        return json_response({"ok": True})
+        return json_response({"ok": True, "config_revision": self._config_revision("push")})
 
     async def _api_push_rank_scope(self, request):
         p = self.plugin
@@ -1708,6 +1764,8 @@ class WebAdminAPI:
             data = await request.json()
         except Exception:
             return json_response({"error": "invalid JSON"}, status_code=400)
+        if self._stale(data, "push"):
+            return _settings_conflict()
         scope = str(data.get("scope", "")).strip().lower()
         if scope not in {"group", "global"}:
             return json_response(
@@ -1720,6 +1778,7 @@ class WebAdminAPI:
             return _monitor_error(str(exc), status_code=500)
         return json_response({
             "ok": True,
+            "config_revision": self._config_revision("push"),
             "rank_push_all": p.rank_push_all,
             "scope": scope,
         })
@@ -1728,7 +1787,8 @@ class WebAdminAPI:
 
     @_dashboard_api("读取监控映射失败")
     async def _api_settings_mapping(self, request, *, headers):
-        return json_response({"steam_group_mapping": self.plugin.config.get("steam_group_mapping", [])},
+        return json_response({"config_revision": self._config_revision("mapping"),
+                              "steam_group_mapping": self.plugin.config.get("steam_group_mapping", [])},
                              headers=headers)
 
     async def _api_settings_get(self, request):
@@ -1741,6 +1801,7 @@ class WebAdminAPI:
         if configured is not None:
             data["configured_fields"] = configured
         data["write_only_fields"] = sorted(WEB_WRITE_ONLY)
+        data["config_revision"] = self._config_revision("settings")
         style = renderer_options(self.plugin).get("style")
         if style:
             data["image_render_style"] = style
@@ -1779,8 +1840,9 @@ class WebAdminAPI:
         if not isinstance(data, dict):
             return error_response("需要配置对象", status_code=400)
         from ...plugin.shell_import import mapping, import_rows
-        if "poll_alert_session" in data:
-            return error_response("请在宿主插件配置中设置轮询提醒私聊会话", status_code=400)
+        scope = "mapping" if set(data) - {"config_revision"} == {"steam_group_mapping"} else "settings"
+        if self._stale(data, scope):
+            return _settings_conflict()
         if "steam_group_mapping" in data:
             entries = data["steam_group_mapping"]
             if not isinstance(entries, list) or not all(isinstance(v, str) for v in entries):
@@ -1800,6 +1862,12 @@ class WebAdminAPI:
             resolved = apply_key_edits(p, resolved)
             resolved = _normalise_settings_values(resolved, p.config)
             patch = validated_patch(resolved)
+            if "poll_alert_session" in patch:
+                from ...application.services.polling_tracking import valid_alert_recipient
+                target = patch["poll_alert_session"].strip()
+                if not _logged_in(request) or (target and not valid_alert_recipient(getattr(p, "context", None), target)):
+                    raise ValueError("提醒对象须为该平台已配置的宿主管理员私聊，请核对实例 ID 和管理员 ID")
+                patch["poll_alert_session"] = target
             if patch:
                 publish_patch(p, patch, require_save=True)
         except ValueError as exc:
@@ -1830,6 +1898,8 @@ class WebAdminAPI:
         }
         for key in QQ_PRIVATE:
             payload[key] = mask_secret(payload.get(key))
+        payload["qq_menu_panel_id"] = str(config.get("qq_menu_panel_id") or "")
+        payload["config_revision"] = self._config_revision("qqofficial")
         return payload
 
     async def _api_qq_official_settings_get(self, request):
@@ -1844,6 +1914,8 @@ class WebAdminAPI:
             return json_response({"error": "配置内容必须是对象"}, status_code=400)
 
         try:
+            if self._stale(data, "qqofficial"):
+                return _settings_conflict()
             settings = normalise_qq_official_settings(data, current=self.plugin.config)
         except ValueError as exc:
             return error_response(str(exc), status_code=400)
@@ -1859,6 +1931,12 @@ class WebAdminAPI:
         return json_response({"ok": True, "settings": self._qq_official_settings_payload()})
 
     async def _api_qq_official_settings_reset(self, request):
+        if request is not None and callable(getattr(request, "json", None)):
+            try:
+                if self._stale(await request.json(), "qqofficial"):
+                    return _settings_conflict()
+            except ValueError:
+                return error_response("请求格式无效", status_code=400)
         patch = {
             key: list(value) if isinstance(value, list) else value
             for key, value in QQ_OFFICIAL_DEFAULTS.items()

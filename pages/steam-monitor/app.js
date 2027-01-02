@@ -32,6 +32,60 @@ document.querySelectorAll(".nav-item").forEach(item=>{
 
 // A response belongs to a specific visit, not just a route (A → B → A).
 let viewVersion=0,formBusy=false,formChanged=()=>false;
+// Watch one visible editor at a time. Poll only opaque revisions; read values on change.
+let configWatch=null;
+function stopConfigWatch(){
+  if(configWatch)clearTimeout(configWatch.timer);
+  configWatch=null;
+}
+function versioned(revision,data){
+  return revision?{...data,config_revision:revision}:data;
+}
+function watchConfig(scope,source,refresh,dirty=()=>formChanged()){
+  stopConfigWatch();
+  if(!source.config_revision)return;
+  const watch=configWatch={source,scope,refresh,dirty,busy:false};
+  watch.timer=setTimeout(checkConfig,4000);
+}
+async function checkConfig(){
+  const w=configWatch;
+  if(!w||w.busy)return;
+  clearTimeout(w.timer);
+  w.busy=true;
+  const revision=w.source.config_revision;
+  const current=()=>configWatch===w&&!formBusy&&!groupCommit.busy&&!pageDialogResolve&&
+    !document.hidden&&revision===w.source.config_revision;
+  const notice=msg=>{
+    const el=document.getElementById(w.scope==="mapping"?"mapping-status":"config-live");
+    if(el&&configWatch===w)el.textContent=msg;
+  };
+  try{
+    if(!current())return;
+    const result=await API.get("/api/settings/revision?scope="+w.scope);
+    if(!current())return;
+    if(!result?.config_revision)throw new Error();
+    if(revision===result.config_revision){
+      if(w.scope!=="mapping")notice("已连接插件配置 · 自动检查更新");
+      return;
+    }
+    const clean=()=>current()&&!w.dirty();
+    if(clean()){
+      await w.refresh(clean);
+      if(configWatch!==w||!current())return;
+    }
+    if(w.dirty())notice("插件配置已在别处更改。已保留未提交的内容，请先复制要保留的修改，再重新读取。");
+  }catch{
+    if(current())notice("暂时未能同步配置，正在重试。当前内容已保留。");
+  }finally{
+    w.busy=false;
+    if(configWatch===w)w.timer=setTimeout(checkConfig,4000);
+  }
+}
+window.addEventListener("focus",checkConfig);
+document.addEventListener?.("visibilitychange",checkConfig);
+function configStatus(){
+  return '<p id="config-live" class="form-help mb-12" role="status">已连接插件配置 · 自动检查更新</p>';
+}
 function watchForm(selector,extra=()=>null){
   const snapshot=()=>JSON.stringify([Array.from(document.querySelectorAll(selector),el=>
     el.type==="checkbox"?el.checked:el.value),extra()]);
@@ -68,6 +122,7 @@ async function navigateTo(page,params){
       pendingInput=input;
     }
   }
+  stopConfigWatch();
   const visit=++viewVersion;
   avatarObserver?.disconnect();
   formChanged=()=>false;
@@ -772,7 +827,9 @@ async function readMapping(){
   if(!settings||typeof settings!=="object"||Array.isArray(settings)||settings.error||
      settings.ok===false||settings.status==="error"||!Array.isArray(rows)||rows.some(row=>typeof row!=="string"))
     throw new Error(settings?.error||settings?.message||"监控映射格式异常，请检查插件配置");
-  return rows.slice();
+  const copy=rows.slice();
+  if(settings.config_revision)Object.defineProperty(copy,"config_revision",{value:settings.config_revision});
+  return copy;
 }
 
 const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
@@ -2654,6 +2711,10 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
 
   function showMapping(base,text=base.join("\n")){
     mappingBase=base;
+    watchConfig("mapping",base,async clean=>{
+      const rows=await readMapping();
+      if(clean())showMapping(rows);
+    },()=>!!(loadingMapping||mappingEdit||groupBatch||groupCommit.readRequired));
     mappingField.value=text;
     mappingField.disabled=false;
     stageMapping.disabled=false;
@@ -2715,7 +2776,7 @@ async function renderGroups(restored=[],restorePlayers=[],filters={}){
     if(removed.length)lines.push("移出清单 "+removed.length+" 行：\n"+removed.join("\n"));
     if(!added.length&&!removed.length)lines.push("调整顺序或去重后的清单：\n"+rows.join("\n"));
     queueBatch({kind:"mapping",label:"高级导入 · 监控映射",base:mappingBase,lines,
-      request:{path:"/api/settings/update",payload:{steam_group_mapping:rows}}});
+      request:{path:"/api/settings/update",payload:versioned(mappingBase.config_revision,{steam_group_mapping:rows})}});
   };
 
   function inputEntries(){
@@ -3002,6 +3063,8 @@ function safeImageUrl(value){
 }
 
 const SL={
+  rank_push_enabled:"自动推送昨日排行榜",
+  poll_alert_session:"连续轮询失败提醒（管理员私聊）",
   image_render_style:"全局图片渲染主题",
   superpower_wordlist:"超能力词条来源",
   superpower_custom_words:"自定义超能力词条",
@@ -3024,7 +3087,8 @@ const SL={
 enable_failure_blacklist:"成就连续失败自动拉黑",steam_api_key:"Steam Web API 密钥（多个逗号分隔，留空保留）",sgdb_api_key:"SteamGridDB API密钥",steam_api_base:"Steam Web API代理地址",steam_store_base:"Steam商店代理地址",sgdb_api_base:"SteamGridDB代理地址",fixed_poll_interval:"固定轮询间隔(秒)",smart_poll_intervals:"智能轮询间隔(分)",retry_times:"API重试次数",max_group_size:"单群最大监控人数",daily_monitor_backups:"每日自动快照保留份数（0 关闭，最多 30）",detailed_poll_log:"详细轮询日志",enable_achievement_poll:"成就轮询推送",enable_steam_style:"列表经典模式新版风格",enable_game_start_notify:"游戏开始通知",enable_game_end_notify:"游戏结束通知",enable_network_fluctuation_notify:"网络波动通知",enable_user_online_notify:"用户上线通知",enable_user_offline_notify:"用户下线通知",notify_send_image:"通知发送图片",notify_send_text:"通知发送文本",notify_quiet_hours:"静默时段(起始,结束)",game_filter_mode:"游戏过滤模式",game_filter_ids:"游戏过滤游戏ID",enable_proxy:"启用网络代理",proxy_url:"代理链接",cache_avatar_hours:"头像缓存时间(小时)",cache_avatar_frame_hours:"头像框缓存时间(小时)",enable_owned_games_notify:"游戏库新入库播报",owned_games_notify_style:"新入库播报样式",owned_games_auto_compact_threshold:"自动切换合并图的款数阈值",owned_games_compact_page_size:"简洁图片每页游戏数",owned_games_compact_max_pages:"简洁模式单轮最多页数",owned_games_compact_cover_concurrency:"简洁图片封面并发数",owned_games_max_per_notify:"单轮最多渲染卡片数(详细模式)",owned_games_ignore_appids:"游戏库忽略的AppID"};
 const settingSections=[
   ["连接与密钥", "先填写 Steam Key。封面和比价密钥按需填写，留空保留现值。", ["steam_api_key", "sgdb_api_key", "itad_api_key"]],
-  ["监控与轮询", "固定间隔为 0 时启用智能轮询，否则所有玩家使用相同秒数。", ["fixed_poll_interval", "smart_poll_intervals", "retry_times", "max_group_size"]],
+  ["监控与轮询", "固定间隔为 0 时启用智能轮询，否则所有玩家使用相同秒数。", ["fixed_poll_interval", "smart_poll_intervals", "retry_times", "max_group_size", "poll_alert_session"]],
+  ["每日排行榜", "按服务器本地时间推送给已订阅群。关闭后保留时间和订阅，仍可手动查看。", ["rank_push_enabled"]],
   ["通知与免打扰", "设置全局默认值。群聊管理可按群或玩家覆盖。静默仅影响通知，不补发。", ["notify_send_text", "notify_send_image", "notify_quiet_hours", "enable_game_start_notify", "enable_game_end_notify", "enable_user_online_notify", "enable_user_offline_notify", "enable_network_fluctuation_notify", "enable_achievement_poll", "enable_failure_blacklist", "game_filter_mode", "game_filter_ids"]],
   ["入库播报", "启用后配置游戏库检查频率、范围和图片样式。", ["enable_owned_games_notify", "owned_games_poll_interval", "owned_games_daily_budget", "owned_games_include_free", "owned_games_grace_days", "owned_games_ignore_appids", "owned_games_notify_style", "owned_games_auto_compact_threshold", "owned_games_compact_page_size", "owned_games_compact_max_pages", "owned_games_compact_cover_concurrency", "owned_games_max_per_notify"]],
   ["游戏比价", "用于查询和跨区对比。", ["price_currency", "price_region", "price_compare_regions"]],
@@ -3034,7 +3098,7 @@ const settingSections=[
   ["备份与排障", "恢复与导出请到群聊管理的维护与备份。排查结束建议关闭详细日志。", ["daily_monitor_backups", "detailed_poll_log"]],
 ].map(([title,hint,keys])=>({title,hint,keys}));
 const SO=settingSections.flatMap(section=>section.keys);
-const BK=["enable_proxy","font_download_enabled","owned_games_include_free","enable_failure_blacklist","detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
+const BK=["rank_push_enabled","enable_proxy","font_download_enabled","owned_games_include_free","enable_failure_blacklist","detailed_poll_log","enable_achievement_poll","enable_steam_style","enable_game_start_notify","enable_game_end_notify","enable_network_fluctuation_notify","enable_user_online_notify","enable_user_offline_notify","notify_send_image","notify_send_text","enable_owned_games_notify"];
 const SELV={
   image_render_style:[
     {v:"classic",t:"经典原版（默认）"},
@@ -3063,12 +3127,13 @@ function clearField(key,configured){
 function clearedFields(){
   return Array.from(document.querySelectorAll("#content [data-clear]:checked"),input=>input.dataset.clear);
 }
-async function renderQQOfficial(){
+async function renderQQOfficial(clean){
   const visit=viewVersion;
   const data=await API.get("/api/qq-official/settings");
-  if(visit!==viewVersion)return;
+  if(visit!==viewVersion||(clean&&!clean()))return;
   const c=document.getElementById("content");
-  c.innerHTML=`<h2 class="page-title">QQ 官方机器人</h2>
+  c.innerHTML=`<div class="flex-between"><h2 class="page-title">QQ 官方机器人</h2>
+    <button class="btn" onclick="navigateTo('qqofficial')">重新读取</button></div>${configStatus()}
     <p class="form-help mb-12">仅使用普通 QQ 群机器人时可跳过。官方机器人请先配置接入，再按需启用指令面板。</p>
     <div class="card qq-config-card mb-12">
       <div class="flex-between mb-20"><div><div class="card-title">基础接入配置</div><p class="form-help">配置仅保存在当前插件中；密钥读取时自动脱敏。修改后建议重载插件。</p></div><label class="toggle"><input type="checkbox" id="qq-official-enabled" aria-label="启用官方机器人接入" ${data.qq_official_enabled?"checked":""}><span class="slider"></span></label></div>
@@ -3082,6 +3147,9 @@ async function renderQQOfficial(){
     <div class="card qq-config-card">
       <div class="card-title mb-20">指令面板</div>
       <div class="settings-grid">
+        <div class="form-group"><span class="form-label">QQ 指令面板 ID（自动同步）</span>
+          <output id="qq-panel-id">${escapeHtml(data.qq_menu_panel_id||"尚未同步")}</output>
+          <p class="form-help">执行 /steam qq菜单同步 后自动记录，无需手填。</p></div>
         <div class="form-group"><label class="flex gap-8 qq-toggle-row"><label class="toggle"><input type="checkbox" id="qq-menu-enabled" ${data.qq_menu_enabled?"checked":""}><span class="slider"></span></label><span>启用 QQ 指令面板</span></label></div>
         <div class="form-group"><label class="form-label" for="qq-menu-scope">使用场景</label><select id="qq-menu-scope" class="form-input"><option value="group" ${data.qq_menu_scope==="group"?"selected":""}>群聊（group）</option><option value="c2c" ${data.qq_menu_scope==="c2c"?"selected":""}>单聊（c2c）</option></select></div>
         <div class="form-group settings-span"><label class="form-label" for="qq-openids">目标群 OpenID</label><textarea id="qq-openids" class="form-input" rows="4" placeholder="每行一个群 OpenID，也可使用逗号分隔">${escapeHtml((data.qq_menu_group_openids||[]).join("\n"))}</textarea><p class="form-help">普通 QQ 群号无效；也可留空后在目标官方群中执行 /steam qq菜单同步 自动获取。</p></div>
@@ -3098,6 +3166,7 @@ async function renderQQOfficial(){
   menu.onchange=scope.onchange=syncMenu;
   syncMenu();
   watchForm(".qq-config-card input,.qq-config-card textarea,.qq-config-card select");
+  watchConfig("qqofficial",data,renderQQOfficial);
 }
 function qqMenuCommandRow(item,index){return `<div class="qq-menu-command" data-index="${index}"><input class="form-input qq-menu-command-name" maxlength="100" value="${escapeAttr(item.command||"")}" placeholder="/steam help"><input class="form-input qq-menu-command-desc" maxlength="100" value="${escapeAttr(item.description||"")}" placeholder="菜单中显示的说明"><div class="qq-menu-command-actions"><button class="btn btn-sm" type="button" title="上移" onclick="moveQQMenuCommand(this,-1)">↑</button><button class="btn btn-sm" type="button" title="下移" onclick="moveQQMenuCommand(this,1)">↓</button><button class="btn btn-sm btn-danger" type="button" onclick="removeQQMenuCommand(this)">删除</button></div></div>`}
 window.addQQMenuCommand=()=>{const list=document.getElementById("qq-menu-commands");if(list.children.length>=20){toast("菜单指令最多 20 项","error");return}list.insertAdjacentHTML("beforeend",qqMenuCommandRow({},list.children.length))};
@@ -3120,9 +3189,9 @@ window.saveQQOfficial=()=>saveForm(async()=>{
   if(secret)payload.qq_official_secret=secret;
   if(callback)payload.qq_official_callback_url=callback;
   if(clear.length)payload.clear_fields=clear;
-  try{const result=await API.post("/api/qq-official/settings",payload);if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
+  try{const result=await API.post("/api/qq-official/settings",versioned(configWatch?.source.config_revision,payload));if(result.ok){toast("QQ 官方机器人配置已保存");await renderQQOfficial()}else toast(result.error||"保存失败","error")}catch(error){toast(error.message||"保存失败","error")}
 });
-window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空，当前编辑也将丢失。"))return;return saveForm(async()=>{const result=await API.post("/api/qq-official/settings/reset",{});if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")})};
+window.resetQQOfficial=async()=>{if(!await pageConfirm("确认恢复 QQ 官方机器人默认配置？AppID、密钥和面板 ID 将被清空，当前编辑也将丢失。"))return;return saveForm(async()=>{const result=await API.post("/api/qq-official/settings/reset",versioned(configWatch?.source.config_revision,{}));if(result.ok){toast("已恢复默认配置");await renderQQOfficial()}else toast(result.error||"重置失败","error")})};
 const IK=["daily_monitor_backups","font_download_timeout_sec","cache_cover_vertical_hours","cache_cover_horizontal_hours","owned_games_poll_interval","owned_games_daily_budget","owned_games_grace_days","fixed_poll_interval","retry_times","max_group_size","cache_avatar_hours","cache_avatar_frame_hours","owned_games_auto_compact_threshold","owned_games_compact_page_size","owned_games_compact_max_pages","owned_games_compact_cover_concurrency","owned_games_max_per_notify"];
 
 function bindSettingFields(){
@@ -3146,7 +3215,7 @@ function bindSettingFields(){
       let visible=0;
       for(const box of section.querySelectorAll("[data-setting]")){
         const key=box.dataset.setting;
-        const match=`${settingSections[i].title} ${key} ${SL[key]}`.toLowerCase().includes(q);
+        const match=`${settingSections[i].title} ${key} ${SL[key]} ${key==="rank_push_enabled"?"时间 小时 分钟 rank_push_hour rank_push_minute":""}`.toLowerCase().includes(q);
         const enabled=relevant(key);
         box.hidden=!match||(!q&&!enabled);
         box.classList.toggle("inactive-setting",!enabled);
@@ -3173,11 +3242,25 @@ function intervalEditor(key,value,labels,min,max){
   if(values.length!==labels.length)return ""; // retain the original editor for legacy values
   return `<div class="interval-grid">${labels.map((label,i)=>`<label>${label}<input class="form-input" type="number" min="${min}" max="${max}" data-parts="${key}" value="${escapeAttr(values[i])}"></label>`).join("")}</div>`;
 }
-async function renderSettings(){
+window.openMapping=async()=>{
+  await navigateTo("groups");
+  const box=document.getElementById("advanced-import");
+  if(box){
+    box.open=true;
+    box.scrollIntoView({block:"start"});
+  }
+};
+function rankClock(data){
+  return [data.rank_push_hour??8,data.rank_push_minute??30].map(x=>String(x).padStart(2,"0")).join(":");
+}
+async function renderSettings(clean){
   const visit=viewVersion;
   const [data,report]=await Promise.all([API.get("/api/settings"),API.get("/api/test/steam/keys").catch(()=>null)]);
-  if(visit!==viewVersion)return;
+  if(visit!==viewVersion||(clean&&!clean()))return;
   const c=document.getElementById("content");
+  const expanded=Array.from(document.querySelectorAll(".setting-section"),el=>el.open);
+  const query=document.getElementById("setting-search")?.value||"";
+  const scroll=c.scrollTop;
   // PR #73 主题/上下线图片字段：仅在后端返回对应字段时挂入设置页，旧后端保持原字段清单。
   if(["glass","classic"].includes(data.image_render_style)&&!SO.includes("image_render_style")){
     settingSections.find(section=>section.keys.includes("enable_steam_style")).keys.unshift("image_render_style");
@@ -3189,10 +3272,16 @@ async function renderSettings(){
     BK.push("enable_presence_image");
   }
   const privateFields=new Set(data.write_only_fields||["itad_api_key","steam_api_key","sgdb_api_key","proxy_url","ssl_ca_file","font_pack_url","itad_api_base","steam_api_base","steam_store_base","sgdb_api_base"]);
+  privateFields.add("poll_alert_session");
   const configured=new Set(data.configured_fields||[]);
   let h=`<div class="flex-between mb-12"><h2 class="page-title">插件设置</h2>
     <button class="btn" onclick="navigateTo('settings')">重新读取插件配置</button></div>
-    <p class="form-help mb-12">按需展开。排行榜时间和接收群在「每日排行榜」设置，密钥检测在「运行诊断」。</p>
+    ${configStatus()}
+    <p class="form-help mb-12">保存后同步到 AstrBot 插件配置。密钥检测在「运行诊断」。其他独立配置：</p>
+    <div class="flex flex-wrap gap-8 mb-12">
+      <button class="btn btn-sm" onclick="openMapping()">监控映射与导入</button>
+      <button class="btn btn-sm" onclick="navigateTo('qqofficial')">QQ 官方机器人与指令面板</button>
+    </div>
     <input type="search" class="form-input mb-12" id="setting-search" aria-label="搜索配置项" placeholder="搜索设置，如通知、轮询、代理…">`;
   for(const {title,hint,keys} of settingSections){
     h+=`<details class="card settings-collapsible setting-section mb-12" ${keys.includes("steam_api_key")?"open":""}><summary>${title}</summary>
@@ -3231,6 +3320,11 @@ async function renderSettings(){
         }
         h+="</div>";
       }
+      if(k==="poll_alert_session")h+='<p class="form-help">连续 3 轮失败或部分失败后提醒一次。填写 平台实例ID:FriendMessage:管理员ID；只接受宿主管理员，留空保留，清空后仅记日志。</p>';
+      if(k==="rank_push_enabled")h+=`<div class="form-group">
+        <label class="form-label" for="cfg-rank-time">每天推送时间（24 小时制）</label>
+        <input type="time" class="form-input" id="cfg-rank-time" required step="60" value="${escapeAttr(rankClock(data))}">
+        <button class="btn btn-sm" type="button" onclick="navigateTo('push')">管理接收群和榜单范围</button></div>`;
       h+="</div>";
     }
     if(keys.includes("superpower_wordlist")){
@@ -3245,6 +3339,15 @@ async function renderSettings(){
   c.innerHTML=h;
   const permissionDetails=document.getElementById("permission-settings");permissionDetails.addEventListener("toggle",()=>{if(permissionDetails.open&&!permissionDetails.dataset.loaded){permissionDetails.dataset.loaded="1";loadPermissionSettings()}});
   bindSettingFields();
+  watchConfig("settings",data,renderSettings);
+  if(expanded.length){
+    document.querySelectorAll(".setting-section").forEach((el,i)=>{el.open=expanded[i]});
+    const search=document.getElementById("setting-search");
+    search.value=query;
+    search.oninput();
+    c.scrollTop=scroll;
+  }
+  const clock=document.getElementById("cfg-rank-time"),initialTime=clock?.value;
   const valueOf=key=>{
     const field=document.getElementById("cfg-"+key);
     return BK.includes(key)?field.checked:field.value;
@@ -3267,6 +3370,12 @@ async function renderSettings(){
   window.saveSet=async()=>{
     if(formBusy||visit!==viewVersion)return;
     const patch={};
+    if(clock&&clock.value!==initialTime){
+      if(!clock.checkValidity()||!/^([01]\d|2[0-3]):[0-5]\d$/.test(clock.value)){
+        toast("请填写有效的每日推送时间","error");return;
+      }
+      [patch.rank_push_hour,patch.rank_push_minute]=clock.value.split(":").map(Number);
+    }
     for(const key of SO){
       const field=document.getElementById("cfg-"+key);
       const parts=Array.from(document.querySelectorAll(`[data-parts="${key}"]`));
@@ -3303,7 +3412,7 @@ async function renderSettings(){
     if((patch.clear_fields||Object.values(patch.key_edits?.slots||{}).includes(null))&&
        !await pageConfirm("确认清空勾选的配置或移除密钥，并保存其他修改？"))return;
     return saveForm(async()=>{
-      const result=await API.post("/api/settings/update",patch);
+      const result=await API.post("/api/settings/update",versioned(data.config_revision,patch));
       if(!result.ok)throw new Error(result.error||result.message||"保存失败");
       toast(result.warning||"已同步插件配置，部分需重载生效");
       await renderSettings();
@@ -3311,6 +3420,7 @@ async function renderSettings(){
   };
   window.downloadLegacyWordlist=async()=>{
     if(formBusy||visit!==viewVersion)return;
+    if(formChanged()){toast("请先保存或放弃当前设置，再下载旧版词条。","error");return}
     if(!await pageConfirm("将从本项目的 GitHub Release 下载旧版词条到本地。请在符合所在群组内容要求的前提下使用，确认继续？"))return;
     return saveForm(async()=>{
       const result=await API.post("/api/superpower/legacy/download",{});

@@ -342,16 +342,24 @@
     "type": "int",
     "default": 0
   },
+  "rank_push_enabled": {
+    "description": "每日排行榜 · 自动推送",
+    "type": "bool",
+    "default": true,
+    "hint": "只向已订阅群发送昨日榜单。关闭后保留时间、范围和订阅，仍可手动查看。接收群与分群 / 全局范围在 WebUI「每日排行榜」管理。"
+  },
   "rank_push_hour": {
-    "description": "每日排行榜推送时间-小时（24小时制）",
+    "description": "每日排行榜 · 小时（0–23）",
     "type": "int",
-    "hint": "取值为 0–23 的整数，默认 8。通过插件页面或 /steam set 保存后立即生效。",
+    "slider": {"min": 0, "max": 23, "step": 1},
+    "hint": "按服务器本地时间，24 小时制，默认 08:30。与下方分钟组成每天的推送时间。",
     "default": 8
   },
   "rank_push_minute": {
-    "description": "每日排行榜推送时间-分钟",
+    "description": "每日排行榜 · 分钟（0–59）",
     "type": "int",
-    "hint": "取值为 0–59 的整数，默认 30。通过插件页面或 /steam set 保存后立即生效。",
+    "slider": {"min": 0, "max": 59, "step": 1},
+    "hint": "例如 20:05 填小时 20、分钟 5。榜单按凌晨 04:00 换日，保存时间不会重置当日发送记录。",
     "default": 30
   },
   "enable_owned_games_notify": {
