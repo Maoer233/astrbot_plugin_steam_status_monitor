@@ -1098,7 +1098,7 @@ if (require.main === module) test("eight page navigation, request ownership, dra
   assert.equal(await ev("!!q('#page-dialog.show')"),true);
   await ev("resolvePageDialog(true);leave");
   assert.equal(await ev("fixture.posts.length"),0);
-  assert.equal(await ev("new Set(SO).size"),55);
+  assert.equal(await ev("new Set(SO).size===SO.length"),true);
   assert.equal(await ev("q('#cfg-superpower_wordlist').value"),"all_ages");
   assert.equal(await ev("q('#cfg-superpower_custom_words').closest('[data-setting]').hidden"),true);
   await ev("q('#cfg-superpower_wordlist').value='custom';q('#cfg-superpower_wordlist').dispatchEvent(new Event('change',{bubbles:true}))");
@@ -1165,5 +1165,75 @@ if (require.main === module) test("group controls and write-only settings on mob
   await yes();
   await wait("fixture.posts.length===3");
   assert.deepEqual(await last(3,"settings/update"),{clear_fields:["proxy_url"]});
+  assert.deepEqual(errors,[]);
+});
+
+if (require.main === module) test("live configuration, private fields and local draft protection", async t => {
+  const {ev, wait, errors, ready, get, nav, last} = await browserControls(t);
+  const schema = require("../../_conf_schema.json");
+  const defaults = Object.fromEntries(Object.entries(schema).map(([k,v]) => [k,v.default]));
+  function install(defaults) {
+    const original=bridge.apiGet;
+    window.shared={...defaults,config_revision:"v1",rank_push_hour:0,rank_push_minute:5,
+      configured_fields:["poll_alert_session"],write_only_fields:["poll_alert_session"]};
+    bridge.apiGet=async(key,params)=>{
+      if(key==="settings/revision")return {config_revision:shared.config_revision};
+      if(key==="settings"){
+        if(fixture.hold)await new Promise(resolve=>{fixture.release=resolve});
+        return structuredClone(shared);
+      }
+      if(key==="qq-official/settings")return structuredClone(shared);
+      if(key==="push/settings")return {...shared,all_groups:["A"],rank_push_groups:["A"],rank_push_all:false};
+      if(key==="test/steam/keys")return {};
+      return original(key,params);
+    };
+    bridge.apiPost=async(key,data)=>{
+      fixture.posts.push(structuredClone({key,data}));
+      if(data.config_revision!==shared.config_revision)return {error:"配置已在别处更改"};
+      Object.assign(shared,data,{config_revision:"saved"});
+      return {...shared,ok:true};
+    };
+  }
+  await ev(`(${install})(${JSON.stringify(defaults)})`);
+  await nav("settings");
+  await ready("#cfg-rank-time");
+  const special=["steam_group_mapping","rank_push_hour","rank_push_minute",...Object.keys(schema).filter(k=>k.startsWith("qq_"))];
+  assert.deepEqual(await ev("Array.from(document.querySelectorAll('[data-setting]'),el=>el.dataset.setting).sort()"),
+    Object.keys(schema).filter(k=>!special.includes(k)).sort());
+  assert.equal(await get("#cfg-poll_alert_session","type"),"password");
+  assert.equal(await get("#cfg-poll_alert_session","value"),"");
+  assert.equal(await get("#cfg-rank-time","value"),"00:05");
+  await ev(`Object.assign(shared,{config_revision:"v2",rank_push_enabled:false,rank_push_hour:9});
+    window.dispatchEvent(new Event("focus"))`);
+  await wait("document.querySelector('#cfg-rank-time').value==='09:05'");
+  assert.equal(await get("#cfg-rank_push_enabled","checked"),false);
+  await ev(`document.querySelector('#cfg-rank-time').value="23:59";
+    document.querySelector('#cfg-rank_push_enabled').click();void saveSet()`);
+  assert.deepEqual(await last(1,"settings/update"),{config_revision:"v2",rank_push_enabled:true,rank_push_hour:23,rank_push_minute:59});
+  await wait("!formBusy");
+  await nav("push");
+  await ready("#push-enabled");
+  assert.equal(await get("#push-hour","valueAsNumber"),23);
+  assert.equal(await get("#push-min","valueAsNumber"),59);
+  await ev("document.querySelector('#push-enabled').click();void updPush()");
+  assert.deepEqual(await last(2,"push/update"),{config_revision:"saved",rank_push_enabled:false});
+  await wait("!formBusy");
+  await nav("qqofficial");
+  await ready("#qq-panel-id");
+  await ev(`Object.assign(shared,{config_revision:"v3",qq_menu_panel_id:"<b>panel</b>"});void checkConfig()`);
+  await wait("document.querySelector('#qq-panel-id').textContent==='<b>panel</b>'");
+  assert.equal(await ev("!!document.querySelector('#qq-panel-id b')"),false);
+  await nav("settings");
+  await ready("#cfg-rank-time");
+  await ev(`fixture.hold=true;Object.assign(shared,{config_revision:"v4",rank_push_hour:13});void checkConfig()`);
+  await wait("!!fixture.release");
+  await ev(`document.querySelector('#cfg-rank-time').value="10:20";fixture.release()`);
+  await wait("document.querySelector('#config-live').textContent.includes('保留未提交')");
+  assert.equal(await get("#cfg-rank-time","value"),"10:20");
+  await ev("void saveSet()");
+  assert.equal((await last(3,"settings/update")).config_revision,"v3");
+  await wait("!formBusy");
+  assert.equal(await get("#cfg-rank-time","value"),"10:20");
+  assert.equal(await ev("shared.rank_push_hour"),13);
   assert.deepEqual(errors,[]);
 });

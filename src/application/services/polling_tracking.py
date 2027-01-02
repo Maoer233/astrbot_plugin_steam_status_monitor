@@ -19,6 +19,27 @@ POLL_ALERT_THRESHOLD = 3
 POLL_ALERT_TIMEOUT = 3
 
 
+def valid_alert_recipient(context, target):
+    """Only an explicit, verifiable administrator private session may receive alerts."""
+    parts = target.split(":") if isinstance(target, str) else []
+    if (len(parts) != 3 or parts[1] != "FriendMessage"
+            or not all(part and part.isprintable() and not any(c.isspace() for c in part)
+                       for part in parts)):
+        return False
+    try:
+        admins = context.get_config(target).get("admins_id")
+    except Exception:
+        return False
+    return isinstance(admins, (list, tuple)) and any(
+        type(uid) in (str, int) and str(uid) == parts[2] for uid in admins
+    )
+
+
+def _auto_rank_enabled(plugin):
+    from ...shared.config_policy import config_bool
+    return config_bool(getattr(plugin, "config", None), "rank_push_enabled")
+
+
 class PollingTrackingMixin:
     """Global polling scheduling and startup initialization orchestration."""
 
@@ -129,18 +150,8 @@ class PollingTrackingMixin:
         if not target or getattr(self, "_poll_stopping", False):
             return
         try:
-            # 只信任宿主显式指定的私聊；不从监控群、分发群或最近事件猜测账号。
-            parts = target.split(":") if isinstance(target, str) else []
-            if (len(parts) != 3 or parts[1] != "FriendMessage"
-                    or not all(part and part.isprintable() and not any(c.isspace() for c in part)
-                               for part in parts)):
-                logger.warning("[轮询] 提醒目标不是有效的私聊会话，已跳过")
-                return
-            admins = self.context.get_config(target).get("admins_id")
-            if not isinstance(admins, (list, tuple)) or not any(
-                type(uid) in (str, int) and str(uid) == parts[2] for uid in admins
-            ):
-                logger.warning("[轮询] 未确认收件人为宿主管理员，已跳过")
+            if not valid_alert_recipient(self.context, target):
+                logger.warning("[轮询] 未确认收件人为宿主管理员，已跳过，本次故障不再补发")
                 return
             from astrbot.api.event import MessageChain
             from astrbot.api.message_components import Plain
@@ -429,12 +440,14 @@ class PollingTrackingMixin:
 
     def _rank_push_allowed(self, now_dt, group_id=None):
         """榜单没有单个玩家；不指定接收群时只检查全局默认值。"""
-        return resolve_notification_policy(
+        return _auto_rank_enabled(self) and resolve_notification_policy(
             getattr(self, "config", None), recipient_group_id=group_id, kind="rank",
             overrides=getattr(self, "notification_overrides", None) if group_id is not None else None,
         ).allows(now_dt)
 
     def _schedule_daily_rank(self, now_dt):
+        if not _auto_rank_enabled(self):
+            return
         due = now_dt.replace(hour=getattr(self, "rank_push_hour", 8),
                              minute=getattr(self, "rank_push_minute", 30), second=0, microsecond=0)
         if due > now_dt:

@@ -2,6 +2,7 @@ import ast
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from src.application.services.notification_tracking import NotificationTrackingMixin
 from src.shared.utils.notify_session import delivery_block_reason
@@ -211,6 +212,7 @@ class StableRetryRoutingTests(unittest.IsolatedAsyncioTestCase):
         await plugin.flush()
         self.assertEqual({"bot:GroupMessage:0_123", "bot2:GroupMessage:99_123"}, {session for session, _ in plugin.messages})
 
+    @patch.dict("sys.modules", {"astrbot.core.config.default": SimpleNamespace(VERSION="4.30.5")})
     async def test_official_underscore_group_is_not_sent_to_truncated_id(self):
         from tests.unit.test_notification_recovery import start
 

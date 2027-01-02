@@ -38,7 +38,7 @@ def normalize_render_settings(config):
 
 
 WRITE_ONLY = frozenset("""
-    steam_api_key itad_api_key sgdb_api_key proxy_url ssl_ca_file font_pack_url
+    steam_api_key itad_api_key sgdb_api_key proxy_url ssl_ca_file font_pack_url poll_alert_session
     itad_api_base steam_api_base steam_store_base sgdb_api_base
 """.split())
 QQ_PRIVATE = frozenset({"qq_official_secret", "qq_official_callback_url"})
@@ -51,7 +51,7 @@ READABLE = frozenset("""
     notify_send_image notify_send_text notify_quiet_hours enable_proxy font_download_enabled
     font_download_timeout_sec cache_avatar_hours cache_avatar_frame_hours cache_cover_vertical_hours
     cache_cover_horizontal_hours game_filter_mode game_filter_ids daily_monitor_backups
-    rank_push_hour rank_push_minute enable_owned_games_notify owned_games_poll_interval
+    rank_push_enabled rank_push_hour rank_push_minute enable_owned_games_notify owned_games_poll_interval
     owned_games_include_free owned_games_max_per_notify owned_games_daily_budget
     owned_games_ignore_appids owned_games_grace_days owned_games_notify_style
     owned_games_auto_compact_threshold owned_games_compact_page_size owned_games_compact_max_pages

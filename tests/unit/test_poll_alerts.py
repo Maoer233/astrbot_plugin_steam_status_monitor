@@ -155,7 +155,7 @@ async def test_alert_errors_do_not_retry_or_change_poll_outcome(plugin, env, mon
     assert (await p._run_scheduled_poll())["outcome"] == "success"
 
 
-async def test_only_host_plugin_settings_can_select_recipient(plugin):
+async def test_chat_and_unauthenticated_updates_cannot_select_recipient(plugin):
     assert SETTINGS_SCHEMA[FIELD]["default"] == ""
     plugin.monitor_state = MonitorStateStore()
     api = WebAdminAPI(plugin)

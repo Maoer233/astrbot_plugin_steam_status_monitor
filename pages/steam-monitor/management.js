@@ -84,15 +84,25 @@ function bindMaintenance({byId,panel,queueBatch,renderDraft,playerLabel,groupLab
   return {downloadFile,inspectPlayer};
 }
 
-async function renderPush(){
+async function renderPush(clean){
   const visit=viewVersion;
   const d=await API.get("/api/push/settings");
-  if(visit!==viewVersion)return;
+  if(visit!==viewVersion||(clean&&!clean()))return;
   const c=document.getElementById("content");
-  c.innerHTML=`<h2 class="page-title">每日排行榜</h2>
+  const savedQuery=clean?document.getElementById("push-search")?.value:"";
+  const savedFilter=clean?document.getElementById("push-filter")?.value:"";
+  const scroll=c.scrollTop;
+  c.innerHTML=`<div class="flex-between"><h2 class="page-title">每日排行榜</h2>
+    <button class="btn" onclick="navigateTo('push')">重新读取</button></div>
+    ${configStatus()}
     <p class="form-help mb-12">按服务器时间每天发送一次。时间、范围和订阅统一保存。实时上下线通知请到插件设置或群聊管理调整。</p>
     <div class="card mb-20">
       <div class="card-title">排行榜推送时间</div>
+      <label class="flex gap-8 mb-12" style="align-items:center">
+        <span class="toggle"><input id="push-enabled" type="checkbox"><span class="slider"></span></span>
+        自动推送昨日排行榜
+      </label>
+      <p class="form-help mb-12" id="push-plan"></p>
       <div class="flex gap-8 push-time" style="align-items:center">
         <input id="push-hour" aria-label="排行榜推送小时" class="form-input" type="number" min="0" max="23" step="1" value="${escapeAttr(d.rank_push_hour)}" style="width:80px"><span>时</span>
         <input id="push-min" aria-label="排行榜推送分钟" class="form-input" type="number" min="0" max="59" step="1" value="${escapeAttr(d.rank_push_minute)}" style="width:80px"><span>分</span>
@@ -115,6 +125,10 @@ async function renderPush(){
   const hour=document.getElementById("push-hour"),minute=document.getElementById("push-min");
   const scopeField=document.getElementById("push-rank-scope");
   scopeField.value=d.rank_push_all?"global":"group";
+  const automatic=document.getElementById("push-enabled");
+  automatic.checked=d.rank_push_enabled!==false;
+  if(savedQuery)search.value=savedQuery;
+  if(savedFilter)filter.value=savedFilter;
   const original=new Set(pushG);
   const changes=()=>({
     add:[...pushG].filter(id=>!original.has(id)),
@@ -124,11 +138,16 @@ async function renderPush(){
   function summary(){
     const {add,remove,scope}=changes();
     const time=hour.valueAsNumber!==d.rank_push_hour||minute.valueAsNumber!==d.rank_push_minute;
-    status.textContent=[time?"时间":"",scope?"范围":"",add.length?"订阅 "+add.length+" 群":"",remove.length?"取消 "+remove.length+" 群":""].filter(Boolean).join(" · ")||"无待保存修改";
-    return !!(time||scope||add.length||remove.length);
+    const changed=automatic.checked!==(d.rank_push_enabled!==false);
+    const at=rankClock({rank_push_hour:hour.value,rank_push_minute:minute.value});
+    document.getElementById("push-plan").textContent=!automatic.checked?"已选择暂停自动推送，保存后保留订阅和时间。":
+      !pushG.size?"尚无接收群，请先在下方订阅。":`计划每天 ${at} 推送到 ${pushG.size} 个订阅群，实际发送遵循静默及通知偏好。`;
+    status.textContent=[changed?"自动推送":"",time?"时间":"",scope?"范围":"",add.length?"订阅 "+add.length+" 群":"",remove.length?"取消 "+remove.length+" 群":""].filter(Boolean).join(" · ")||"无待保存修改";
+    return !!(changed||time||scope||add.length||remove.length);
   }
-  hour.oninput=minute.oninput=scopeField.onchange=summary;
+  automatic.onchange=hour.oninput=minute.oninput=scopeField.onchange=summary;
   formChanged=summary;
+  watchConfig("push",d,renderPush);
   function showSubscriptions(){
     const q=search.value.trim().toLowerCase();
     matched=allG.filter(id=>!filter.value||(filter.value==="stale"?stale.has(id):pushG.has(id)===(filter.value==="on")))
@@ -170,23 +189,26 @@ async function renderPush(){
     }
     const {add,remove,scope}=changes();
     const patch={};
+    if(automatic.checked!==(d.rank_push_enabled!==false))patch.rank_push_enabled=automatic.checked;
     if(h!==d.rank_push_hour)patch.rank_push_hour=h;
     if(m!==d.rank_push_minute)patch.rank_push_minute=m;
     if(!summary()){toast("没有改动");return}
     const verified=[];
     async function update(path,payload){
-      const result=await API.post("/api/push/"+path,payload);
-      if(!result?.ok)throw new Error(result?.error||"保存失败");
+      const result=await API.post("/api/push/"+path,versioned(d.config_revision,payload));
+      if(!result?.ok)throw new Error(result?.error||result?.message||"保存失败");
+      if(result.config_revision)d.config_revision=result.config_revision;
       return result;
     }
     try{
       if(Object.keys(patch).length){
         const result=await update("update",patch);
+        d.rank_push_enabled=result.rank_push_enabled??patch.rank_push_enabled??d.rank_push_enabled;
         d.rank_push_hour=result.rank_push_hour??h;
         d.rank_push_minute=result.rank_push_minute??m;
         if(hour.valueAsNumber===h)hour.value=d.rank_push_hour;
         if(minute.valueAsNumber===m)minute.value=d.rank_push_minute;
-        verified.push("时间");
+        verified.push("推送计划");
       }
       for(const [path,ids] of [["groups/remove",remove],["rank-scope",scope],["groups/add",add]]){
         const mode=path==="rank-scope";
@@ -194,6 +216,7 @@ async function renderPush(){
         await update(path,mode?{scope:scopeField.value}:{group_ids:ids});
         const current=await API.get("/api/push/settings");
         const on=path==="groups/add";
+        if(d.config_revision&&current.config_revision!==d.config_revision)throw new Error("配置已更新，请重新读取核对");
         if(mode?current.rank_push_all!==(scopeField.value==="global"):
           !Array.isArray(current.rank_push_groups)||ids.some(id=>current.rank_push_groups.includes(id)!==on))
           throw new Error("回读不一致");
@@ -206,6 +229,7 @@ async function renderPush(){
       toast((verified.length?"已保存："+verified.join("、")+"。":"")+error.message+"，请核对剩余修改","error");
     }finally{showSubscriptions()}
   });
+  if(clean)c.scrollTop=scroll;
 }
 
 // Only rows on screen are windowed. Batch actions always receive the entire filtered list.

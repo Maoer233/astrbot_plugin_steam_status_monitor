@@ -50,7 +50,7 @@ _WEB_BOOL = (
     "detailed_poll_log", "enable_presence_image", "enable_achievement_poll",
     "enable_steam_style", "enable_game_start_notify", "enable_game_end_notify",
     "enable_network_fluctuation_notify", "enable_user_online_notify",
-    "enable_user_offline_notify", "notify_send_text", "notify_send_image",
+    "enable_user_offline_notify", "notify_send_text", "notify_send_image", "rank_push_enabled",
     "enable_proxy", "enable_owned_games_notify",
 )
 _WEB_DEFAULTS = {

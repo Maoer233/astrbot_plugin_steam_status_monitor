@@ -18,6 +18,7 @@ BOOL_DEFAULTS = {
     "enable_user_online_notify": False,
     "enable_user_offline_notify": False,
     "notify_send_image": True,
+    "rank_push_enabled": True,
     "notify_send_text": True,
     "enable_proxy": False,
     "font_download_enabled": True,
